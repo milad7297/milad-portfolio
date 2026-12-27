@@ -3,11 +3,11 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Elena Voss — Cybersecurity Engineer</title>
-<meta name="description" content="Cybersecurity engineer specialising in offensive testing, detection engineering and cloud security architecture.">
+<title>Milad Babu — Full-Stack Developer & Cybersecurity Researcher</title>
+<meta name="description" content="Milad Babu is a Computer Engineering student and full-stack developer focused on ethical cybersecurity, web and network security, and secure software development.">
 <!--
   ═══════════════════════════════════════════════════════════════
-  EDIT ME: Search for "Elena Voss" to change the name throughout.
+  EDIT ME: Search for "Milad Babu" to change the name throughout.
   Search for "YOUR_" for email / links to replace.
   The 3D scene is built with Three.js (embedded inline — no CDN,
   no build step). Just open this file or serve the folder.
@@ -219,6 +219,9 @@ body.dragging,body.dragging *{user-select:none!important;-webkit-user-select:non
 .card-link:hover{gap:12px;color:var(--accent)}
 
 /* ───────── WORK ───────── */
+.projects-empty{border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);backdrop-filter:blur(10px);padding:38px 34px;margin-bottom:8px}
+.projects-empty h3{font-size:20px;font-weight:650;margin-bottom:10px}
+.projects-empty p{color:var(--muted);font-size:15px;line-height:1.75;max-width:56ch}
 .work-list{border-top:1px solid var(--line)}
 .work-row{border-bottom:1px solid var(--line);cursor:pointer;transition:background .3s}
 .work-row:hover{background:rgba(255,255,255,.022)}
@@ -421,33 +424,33 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
 
 <!-- ══════════ NAV ══════════ -->
 <header class="nav" id="siteNav">
-  <a class="brand" href="#top" aria-label="Elena Voss — home">
+  <a class="brand" href="#top" aria-label="Milad Babu — home">
     <span class="brand-mark" aria-hidden="true">
       <svg viewBox="0 0 32 32" fill="none">
         <rect x="7" y="7" width="18" height="18" transform="rotate(45 16 16)" stroke="#eaeae8" stroke-width="1.3"/>
         <circle cx="16" cy="16" r="2" fill="#eaeae8"/>
       </svg>
     </span>
-    <span class="brand-text"><strong>Elena Voss</strong><span class="brand-sep" aria-hidden="true">—</span><span class="brand-role">Cybersecurity · Software</span></span>
+    <span class="brand-text"><strong>Milad Babu</strong><span class="brand-sep" aria-hidden="true">—</span><span class="brand-role">Full-Stack Developer</span></span>
   </a>
   <nav class="links" aria-label="Primary">
-    <a class="nl" href="#expertise">Expertise</a>
-    <a class="nl" href="#work">Work</a>
+    <a class="nl" href="#expertise">Skills</a>
+    <a class="nl" href="#work">Projects</a>
     <a class="nl" href="#lab">Lab</a>
     <a class="nl" href="#about">About</a>
-    <a class="nav-cta" href="#contact">Start a review</a>
+    <a class="nav-cta" href="#contact">Contact me</a>
     <button class="burger" id="burger" aria-label="Open menu" aria-expanded="false" aria-haspopup="true" aria-controls="mobileMenu"><span></span><span></span></button>
   </nav>
 </header>
 <div class="menu-scrim" id="menuScrim" aria-hidden="true"></div>
 <div class="mobile-menu" id="mobileMenu" role="dialog" aria-modal="true" aria-label="Menu">
   <nav aria-label="Mobile">
-    <a class="m-link" href="#expertise" style="--i:0"><span class="m-idx">01</span><span class="m-label">Expertise</span><span class="m-state" aria-hidden="true"></span><span class="m-arrow" aria-hidden="true">→</span></a>
-    <a class="m-link" href="#work" style="--i:1"><span class="m-idx">02</span><span class="m-label">Work</span><span class="m-state" aria-hidden="true"></span><span class="m-arrow" aria-hidden="true">→</span></a>
+    <a class="m-link" href="#expertise" style="--i:0"><span class="m-idx">01</span><span class="m-label">Skills</span><span class="m-state" aria-hidden="true"></span><span class="m-arrow" aria-hidden="true">→</span></a>
+    <a class="m-link" href="#work" style="--i:1"><span class="m-idx">02</span><span class="m-label">Projects</span><span class="m-state" aria-hidden="true"></span><span class="m-arrow" aria-hidden="true">→</span></a>
     <a class="m-link" href="#lab" style="--i:2"><span class="m-idx">03</span><span class="m-label">Lab</span><span class="m-state" aria-hidden="true"></span><span class="m-arrow" aria-hidden="true">→</span></a>
     <a class="m-link" href="#about" style="--i:3"><span class="m-idx">04</span><span class="m-label">About</span><span class="m-state" aria-hidden="true"></span><span class="m-arrow" aria-hidden="true">→</span></a>
   </nav>
-  <a class="m-cta" href="#contact" style="--i:4">Start a review <span aria-hidden="true">→</span></a>
+  <a class="m-cta" href="#contact" style="--i:4">Contact me <span aria-hidden="true">→</span></a>
   <p class="m-foot" style="--i:5"><a href="mailto:hello@YOUR_DOMAIN.example">hello@YOUR_DOMAIN.example</a></p>
 </div>
 
@@ -456,11 +459,11 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
   <!-- ══════════ HERO ══════════ -->
   <section class="hero" id="hero" tabindex="0" aria-label="Introduction. Use arrow keys to rotate the 3D scene.">
     <div class="hero-inner">
-      <h1>I work on the security of software and systems.</h1>
-      <p class="hero-sub">Day to day: penetration testing, detection engineering, and cloud security architecture — mostly for companies in regulated industries.</p>
+      <h1>Exploring Cybersecurity. Building Software.</h1>
+      <p class="hero-sub">I'm a Computer Engineering student and full-stack developer, focused on ethical cybersecurity. I build practical skills through learning, experimentation, and hands-on projects in web and network security.</p>
       <div class="hero-ctas">
-        <a class="btn btn-primary" href="#work">View selected work</a>
-        <a class="btn btn-ghost" href="#contact">Start a review</a>
+        <a class="btn btn-primary" href="#work">See my projects</a>
+        <a class="btn btn-ghost" href="#contact">Contact me</a>
       </div>
     </div>
     <div class="hero-bottom">
@@ -487,10 +490,10 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
     <div class="wrap">
       <div class="sec-head reveal">
         <div>
-          <p class="kicker"><span class="idx">01</span> Expertise</p>
-          <h2 class="title">Areas of work</h2>
+          <p class="kicker"><span class="idx">01</span> Skills</p>
+          <h2 class="title">Skills &amp; interests</h2>
         </div>
-        <p class="lead">Each engagement includes a report with steps to reproduce every finding, plus time spent implementing fixes with your team.</p>
+        <p class="lead">Things I'm actively learning and practicing right now. This list will grow as I complete projects.</p>
       </div>
 
       <div class="cards">
@@ -499,10 +502,10 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
             <span class="card-icon"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.6"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="1" fill="currentColor"/><path d="M12 3.5v3M12 17.5v3M3.5 12h3M17.5 12h3"/></svg></span>
             <span class="card-no">/ 01</span>
           </div>
-          <h3>Offensive Security &amp; Red Team</h3>
-          <p>I test how an attacker would move through your systems, from the public perimeter to internal accounts, and document each step so it can be reproduced and fixed.</p>
-          <div class="tags"><span class="tag">External &amp; internal pentest</span><span class="tag">Red team ops</span><span class="tag">Phishing simulation</span><span class="tag">Physical</span></div>
-          <div class="card-foot"><span class="metric"><b>212</b> critical paths found</span><a class="card-link" href="#work">See engagements →</a></div>
+          <h3>Web &amp; Network Penetration Testing</h3>
+          <p>Practicing ethical penetration testing on lab systems I set up myself — learning how web applications and networks fail, so I can understand how to protect them.</p>
+          <div class="tags"><span class="tag">Web security</span><span class="tag">Network security</span><span class="tag">Ethical testing</span></div>
+          <div class="card-foot"><a class="card-link" href="#lab">See the lab →</a></div>
         </article>
 
         <article class="card reveal" style="--d:.08s">
@@ -510,10 +513,10 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
             <span class="card-icon"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.6"><path d="M3 12h4l2.5-6 4 12 2.5-6h5"/></svg></span>
             <span class="card-no">/ 02</span>
           </div>
-          <h3>Detection &amp; Response Engineering</h3>
-          <p>I build and tune logging, detection rules, and incident playbooks for your environment. Coverage is checked with purple-team exercises, not just rule counts.</p>
-          <div class="tags"><span class="tag">SIEM / EDR tuning</span><span class="tag">Threat hunting</span><span class="tag">MITRE ATT&amp;CK</span><span class="tag">IR retainer</span></div>
-          <div class="card-foot"><span class="metric"><b>−68%</b> mean time to detect</span><a class="card-link" href="#lab">Inside the lab →</a></div>
+          <h3>Full-Stack Development</h3>
+          <p>Building web applications from the database to the interface, and learning to write clean, working code where the pieces fit together properly.</p>
+          <div class="tags"><span class="tag">Web applications</span><span class="tag">Front-end</span><span class="tag">Back-end</span></div>
+          <div class="card-foot"><a class="card-link" href="#work">See projects →</a></div>
         </article>
 
         <article class="card reveal" style="--d:0s">
@@ -521,10 +524,10 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
             <span class="card-icon"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.6"><path d="M7 18a5 5 0 1 1 .9-9.9A6 6 0 0 1 19.5 11 4.5 4.5 0 0 1 17.5 18H7Z"/><path d="M12 12v7M9.5 16.5 12 19l2.5-2.5"/></svg></span>
             <span class="card-no">/ 03</span>
           </div>
-          <h3>Cloud Security Architecture</h3>
-          <p>Cloud landing zones, identity and access controls, and workload protection across AWS, Azure, and GCP — reviewed against how your team actually builds and ships software.</p>
-          <div class="tags"><span class="tag">Landing zones</span><span class="tag">IAM hardening</span><span class="tag">CSPM / IaC review</span><span class="tag">Zero trust</span></div>
-          <div class="card-foot"><span class="metric"><b>40+</b> cloud estates secured</span><a class="card-link" href="#contact">Discuss yours →</a></div>
+          <h3>Network Security</h3>
+          <p>Studying how networks are structured and secured — an interest that grew out of penetration testing practice and my coursework.</p>
+          <div class="tags"><span class="tag">Networking</span><span class="tag">Network security</span></div>
+          <div class="card-foot"><a class="card-link" href="#contact">Get in touch →</a></div>
         </article>
 
         <article class="card reveal" style="--d:.08s">
@@ -532,10 +535,10 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
             <span class="card-icon"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.6"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15" r="1.6"/></svg></span>
             <span class="card-no">/ 04</span>
           </div>
-          <h3>Cryptography &amp; Privacy Engineering</h3>
-          <p>Key management, tokenisation, and data-flow design for regulated data, aligned with GDPR requirements and documented so engineers can implement them directly.</p>
-          <div class="tags"><span class="tag">KMS / HSM design</span><span class="tag">Data classification</span><span class="tag">GDPR / DORA / NIS2</span><span class="tag">Privacy review</span></div>
-          <div class="card-foot"><span class="metric"><b>100%</b> audit pass rate</span><a class="card-link" href="#about">Approach →</a></div>
+          <h3>Cybersecurity Research</h3>
+          <p>Following security research, reading write-ups, and keeping notes on techniques and mistakes — the habit that ties the rest together.</p>
+          <div class="tags"><span class="tag">Research</span><span class="tag">Lab notes</span><span class="tag">Documentation</span></div>
+          <div class="card-foot"><a class="card-link" href="#about">More about me →</a></div>
         </article>
       </div>
     </div>
@@ -546,76 +549,17 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
     <div class="wrap">
       <div class="sec-head reveal">
         <div>
-          <p class="kicker"><span class="idx">02</span> Selected work</p>
-          <h2 class="title">Selected engagements</h2>
+          <p class="kicker"><span class="idx">02</span> Projects</p>
+          <h2 class="title">Projects</h2>
         </div>
-        <p class="lead">Client names and identifying details are withheld under NDA. Select a row for the scope and outcome.</p>
+        <p class="lead">Completed projects will appear here as I finish them — with links to the code and short notes on what I built and learned.</p>
       </div>
 
       <div class="work-list reveal" id="workList">
-        <article class="work-row">
-          <div class="work-head" role="button" tabindex="0" aria-expanded="false">
-            <span class="work-no">W·01</span>
-            <h3 class="work-title">Red team — European fintech platform<small>6-week adversary emulation · 240 employees · FCA-regulated</small></h3>
-            <span class="work-meta">Sector <b>Financial services</b><br>Duration <b>6 weeks</b></span>
-            <span class="work-arrow" aria-hidden="true">+</span>
-          </div>
-          <div class="work-body"><div class="work-body-inner">
-            <div>
-              <p>Full-chain emulation of a financially motivated intrusion group: OSINT, targeted phishing, external exploitation and lateral movement toward the payments environment. Crown jewels reached in 11 days through a forgotten vendor VPN appliance.</p>
-              <div class="work-tags"><span class="tag">Red team</span><span class="tag">MITRE ATT&amp;CK emulation</span><span class="tag">Purple team</span></div>
-            </div>
-            <div class="outcome"><div class="o-lbl">Outcome</div><p>Vendor access path closed, detection coverage rebuilt around the observed TTPs. Re-test: intrusion contained at perimeter within 4 hours.</p></div>
-          </div></div>
-        </article>
-
-        <article class="work-row">
-          <div class="work-head" role="button" tabindex="0" aria-expanded="false">
-            <span class="work-no">W·02</span>
-            <h3 class="work-title">Cloud landing zone — healthcare group<small>AWS multi-account redesign · NIS2 / GDPR · 14 hospitals</small></h3>
-            <span class="work-meta">Sector <b>Healthcare</b><br>Duration <b>4 months</b></span>
-            <span class="work-arrow" aria-hidden="true">+</span>
-          </div>
-          <div class="work-body"><div class="work-body-inner">
-            <div>
-              <p>Redesigned a flat, single-account AWS estate into a 38-account zero-trust landing zone with centralised logging, break-glass access and per-workload encryption. IaC-reviewed end to end.</p>
-              <div class="work-tags"><span class="tag">AWS architecture</span><span class="tag">Zero trust</span><span class="tag">IaC review</span><span class="tag">NIS2</span></div>
-            </div>
-            <div class="outcome"><div class="o-lbl">Outcome</div><p>Blast radius cut from "entire estate" to single workload. Passed health-sector audit with zero critical findings; findings closed dropped 71%.</p></div>
-          </div></div>
-        </article>
-
-        <article class="work-row">
-          <div class="work-head" role="button" tabindex="0" aria-expanded="false">
-            <span class="work-no">W·03</span>
-            <h3 class="work-title">Detection engineering — logistics SaaS<small>SIEM rebuild · EDR rollout · 1,900 endpoints</small></h3>
-            <span class="work-meta">Sector <b>Logistics / SaaS</b><br>Duration <b>3 months</b></span>
-            <span class="work-arrow" aria-hidden="true">+</span>
-          </div>
-          <div class="work-body"><div class="work-body-inner">
-            <div>
-              <p>Inherited a noisy SIEM generating 900 alerts a day, 94% false positive. Rebuilt telemetry, retired 300 dead rules, wrote 42 ATT&amp;CK-mapped detections and validated each with live-fire purple team exercises.</p>
-              <div class="work-tags"><span class="tag">Detection engineering</span><span class="tag">SIEM / EDR</span><span class="tag">Threat hunting</span></div>
-            </div>
-            <div class="outcome"><div class="o-lbl">Outcome</div><p>Alert volume down to ~40/day at higher fidelity. Mean time to detect: 26 hours → 38 minutes.</p></div>
-          </div></div>
-        </article>
-
-        <article class="work-row">
-          <div class="work-head" role="button" tabindex="0" aria-expanded="false">
-            <span class="work-no">W·04</span>
-            <h3 class="work-title">Crypto &amp; privacy review — payments processor<small>Key management redesign · PCI DSS 4.0 · tokenisation</small></h3>
-            <span class="work-meta">Sector <b>Payments</b><br>Duration <b>8 weeks</b></span>
-            <span class="work-arrow" aria-hidden="true">+</span>
-          </div>
-          <div class="work-body"><div class="work-body-inner">
-            <div>
-              <p>Review of HSM-backed key ceremonies, token vault design and cardholder-data flows across 11 services. Found two services quietly logging PAN-adjacent data — both remediated before assessment.</p>
-              <div class="work-tags"><span class="tag">Cryptography</span><span class="tag">PCI DSS 4.0</span><span class="tag">Tokenisation</span><span class="tag">GDPR</span></div>
-            </div>
-            <div class="outcome"><div class="o-lbl">Outcome</div><p>Cardholder data scope reduced 58%. Assessor's report: level-1 compliance achieved first attempt, no compensating controls required.</p></div>
-          </div></div>
-        </article>
+        <div class="projects-empty">
+          <h3>Projects coming soon</h3>
+          <p>I'm currently building this portfolio. As I finish projects, I'll add them here with links to the code and short notes on what I built and learned.</p>
+        </div>
       </div>
     </div>
   </section>
@@ -628,14 +572,14 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
           <p class="kicker"><span class="idx">03</span> The lab</p>
           <h2 class="title">Terminal sessions</h2>
         </div>
-        <p class="lead">Recordings of typical tasks: checking an external perimeter, writing and testing a detection, and reviewing an infrastructure change. The telemetry feed is simulated.</p>
+        <p class="lead">Practice sessions from my own learning: probing a test target I set up, checking what a service exposes, and reviewing a configuration change. The telemetry feed is simulated.</p>
       </div>
 
       <div class="lab-grid">
         <div class="terminal reveal">
           <div class="term-bar">
             <span class="tl"></span><span class="tl"></span><span class="tl"></span>
-            <span class="term-title">evoss@workstation: ~/hunt</span>
+            <span class="term-title">milad@workstation: ~/hunt</span>
             <div class="term-tabs" role="tablist" aria-label="Terminal session">
               <button class="term-tab active" data-session="hunt">Hunt</button>
               <button class="term-tab" data-session="detect">Detect</button>
@@ -667,23 +611,20 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
       <div class="sec-head reveal">
         <div>
           <p class="kicker"><span class="idx">04</span> Method</p>
-          <h2 class="title">How an engagement runs</h2>
+          <h2 class="title">How I approach this</h2>
         </div>
-        <p class="lead">Engagements follow the same five steps, adjusted to the scope. Progress and findings are shared with your team throughout.</p>
+        <p class="lead">A simple workflow I follow for labs and projects alike.</p>
       </div>
       <div class="steps" id="steps">
         <div id="step-progress"></div>
-        <div class="step reveal" style="--d:0s"><div class="step-dot">01</div><h3>Recon</h3><p>Passive mapping first: attack surface, exposed services, leaked credentials, shadow assets. This phase is read-only, so production systems are not disturbed.</p></div>
-        <div class="step reveal" style="--d:.07s"><div class="step-dot">02</div><h3>Map</h3><p>Threat-model the environment against real adversary TTPs. We agree the crown jewels and the paths worth proving.</p></div>
-        <div class="step reveal" style="--d:.14s"><div class="step-dot">03</div><h3>Test</h3><p>Controlled exploitation with full logging. Every step reproducible — your blue team gets the same packet captures I do.</p></div>
-        <div class="step reveal" style="--d:.21s"><div class="step-dot">04</div><h3>Harden</h3><p>Prioritised remediation with your engineers, not at them. Fixes verified by re-test, not by ticket status.</p></div>
-        <div class="step reveal" style="--d:.28s"><div class="step-dot">05</div><h3>Monitor</h3><p>Detections handed over with playbooks and ATT&amp;CK coverage maps, so the next attempt is caught in minutes.</p></div>
+        <div class="step reveal" style="--d:0s"><div class="step-dot">01</div><h3>Research</h3><p>Start by understanding the system: how it works, where the inputs are, and what could go wrong.</p></div>
+        <div class="step reveal" style="--d:.07s"><div class="step-dot">02</div><h3>Plan</h3><p>Pick one thing to test or build, and set up a clean lab environment for it.</p></div>
+        <div class="step reveal" style="--d:.14s"><div class="step-dot">03</div><h3>Practice</h3><p>Work through it hands-on, making mistakes in the lab where it is safe to do so.</p></div>
+        <div class="step reveal" style="--d:.21s"><div class="step-dot">04</div><h3>Review</h3><p>Check what happened, fix the problems I ran into, and repeat the test.</p></div>
+        <div class="step reveal" style="--d:.28s"><div class="step-dot">05</div><h3>Document</h3><p>Write up what I learned — mainly for myself, but useful to share.</p></div>
       </div>
 
-      <div class="quote reveal" style="margin-top:clamp(80px,10vw,130px)">
-        <blockquote>“Voss found issues our earlier tests had missed, documented them clearly, and worked with our team until the re-test passed.”</blockquote>
-        <cite>CISO · European fintech · engagement W·01</cite>
-      </div>
+      
     </div>
   </section>
 
@@ -699,33 +640,34 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
                 <polygon points="50,4 90,27 90,73 50,96 10,73 10,27" stroke="#a3a3ab" stroke-width="1.4" opacity=".8"/>
                 <polygon points="50,20 76,35 76,65 50,80 24,65 24,35" stroke="#eaeae8" stroke-width="1.2" opacity=".9"/>
               </svg>
-              <span class="initials">EV</span>
+              <span class="initials">MB</span>
             </div>
             <div>
-              <div class="id-name">Elena Voss</div>
-              <div class="id-role">Cybersecurity Engineer<br>Offensive · Detection · Cloud</div><br>
-              <span class="id-clearance">● Identity verified — NL / EU</span>
+              <div class="id-name">Milad Babu</div>
+              <div class="id-role">Full-Stack Developer<br>Cybersecurity Researcher · Web &amp; Network Penetration Tester</div><br>
+              <span class="id-clearance">● Remote worldwide</span>
             </div>
           </div>
           <div class="id-rows">
-            <div class="id-row"><span class="k">Base</span><span class="v">Amsterdam, NL <span>· remote worldwide</span></span></div>
-            <div class="id-row"><span class="k">Experience</span><span class="v">9+ years <span>in security engineering</span></span></div>
-            <div class="id-row"><span class="k">Certifications</span><span class="v">OSCP · CISSP <span>(active)</span></span></div>
-            <div class="id-row"><span class="k">Frameworks</span><span class="v">MITRE ATT&amp;CK · NIST CSF <span>· ISO 27001</span></span></div>
-            <div class="id-row"><span class="k">Compliance</span><span class="v">GDPR · NIS2 · DORA · PCI DSS</span></span></div>
-            <div class="id-row"><span class="k">Languages</span><span class="v">English · Nederlands · Deutsch</span></span></div>
+            <div class="id-row"><span class="k">Base</span><span class="v">Iran <span>· remote worldwide</span></span></div>
+            
+            
+            
+            
+            <div class="id-row"><span class="k">Languages</span><span class="v">Persian · English</span></span></div>
+            <div class="id-row"><span class="k">Focus</span><span class="v">Web &amp; network security <span>· full-stack development</span></span></div>
           </div>
         </div>
 
         <div class="about-copy reveal" style="--d:.1s">
           <h2 class="title" style="margin-bottom:28px">Background</h2>
-          <p>I started in infrastructure engineering, which is useful preparation for this work: <strong>I have operated many of the systems I now test.</strong> Findings therefore come with the specific configuration change or detection rule needed, and a re-test to confirm the fix.</p>
-          <p>Most of my work is for regulated organisations in Europe — finance, healthcare, and logistics — where audit evidence matters alongside the technical fix.</p>
+          <p>I'm Milad Babu, a Computer Engineering student with interests in web security, network security, and secure software development. <strong>This site is where I document what I'm learning</strong> and share projects as I build them.</p>
+          <p>My current focus is practical: building full-stack applications, and practicing ethical penetration testing on systems I set up myself or that are explicitly provided for learning.</p>
           <div class="principles">
-            <div class="principle"><span class="p-no">P·01</span><div><h3>Reproducible findings</h3><p>Findings are only reported once they can be reproduced. Each one includes the steps taken, the impact, and a suggested fix.</p></div></div>
-            <div class="principle"><span class="p-no">P·02</span><div><h3>Detections are tested live</h3><p>New detections are exercised against simulated attacks, and response time is measured from the exercise, not from the number of rules written.</p></div></div>
-            <div class="principle"><span class="p-no">P·03</span><div><h3>Work with your engineers</h3><p>Fixes are implemented together with your team, so they can repeat the same checks after the engagement ends.</p></div></div>
-            <div class="principle"><span class="p-no">P·04</span><div><h3>Confidential by default</h3><p>NDA by default, findings handled as sensitive material, client names never used without permission.</p></div></div>
+            <div class="principle"><span class="p-no">P·01</span><div><h3>Learn by doing</h3><p>I learn best by building and testing things myself, in lab environments set up for that purpose.</p></div></div>
+            <div class="principle"><span class="p-no">P·02</span><div><h3>Document as I go</h3><p>I keep notes on experiments and projects so progress is easy to review and share.</p></div></div>
+            <div class="principle"><span class="p-no">P·03</span><div><h3>Share honest progress</h3><p>This portfolio will only list projects and skills I can actually show or demonstrate.</p></div></div>
+            <div class="principle"><span class="p-no">P·04</span><div><h3>Work ethically</h3><p>Testing is only done on systems I own or have permission to test. That is the point of ethical cybersecurity.</p></div></div>
           </div>
         </div>
       </div>
@@ -738,46 +680,44 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
       <p class="kicker reveal"><span class="idx">06</span> Contact</p>
       <div class="contact-grid">
         <div class="reveal">
-          <h2 class="contact-big">Tell me what you need tested.</h2>
-          <p class="lead" style="margin-top:26px">Describe the environment, the timeline, and any compliance deadlines. I reply within two working days with a scoped proposal, including what I would test first and why.</p>
-          <p class="contact-alt">
-            Prefer email? <a href="mailto:hello@YOUR_DOMAIN.example">hello@YOUR_DOMAIN.example</a><br>
-            Response time: &lt; 2 working days · NDA available on request<br>
-            Based in Amsterdam · Engagements across the EU
+          <h2 class="contact-big">Get in touch.</h2>
+          <p class="lead" style="margin-top:26px">If you'd like to talk about a project, a lab experiment, or anything security-related I'm learning, send a message or email me directly.</p>
+          <p class="contact-alt">Prefer email? <a href="mailto:hello@YOUR_DOMAIN.example">hello@YOUR_DOMAIN.example</a><br>
+            Based in Iran · Available remotely worldwide
           </p>
         </div>
         <form class="form reveal" id="contactForm" style="--d:.1s" novalidate>
           <div id="formFields">
-            <h3>Request a security review</h3>
-            <p class="f-sub">I reply within two working days with scope and next steps.</p>
+            <h3>Send a message</h3>
+            <p class="f-sub">I read every message and reply by email.</p>
             <div class="field"><label for="f-name">Your name</label><input id="f-name" name="name" type="text" autocomplete="name" required placeholder="Jane Kowalski"></div>
             <div class="field"><label for="f-email">Work email</label><input id="f-email" name="email" type="email" autocomplete="email" required placeholder="jane@company.com"></div>
-            <div class="field scope-field"><label id="scope-label">Engagement type</label>
+            <div class="field scope-field"><label id="scope-label">What is this about?</label>
             <div class="scope-grid" role="radiogroup" aria-labelledby="scope-label">
-          <button type="button" class="scope-card selected" role="radio" aria-checked="true" tabindex="0" data-value="Offensive security / pentest" style="--i:0"><span class="scope-card-title">Offensive security / pentest</span><span class="scope-check" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.2 4.8 8.4 9.5 3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></button>
-          <button type="button" class="scope-card" role="radio" aria-checked="false" tabindex="-1" data-value="Red team operation" style="--i:1"><span class="scope-card-title">Red team operation</span><span class="scope-check" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.2 4.8 8.4 9.5 3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></button>
-          <button type="button" class="scope-card" role="radio" aria-checked="false" tabindex="-1" data-value="Detection engineering" style="--i:2"><span class="scope-card-title">Detection engineering</span><span class="scope-check" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.2 4.8 8.4 9.5 3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></button>
-          <button type="button" class="scope-card" role="radio" aria-checked="false" tabindex="-1" data-value="Cloud security architecture" style="--i:3"><span class="scope-card-title">Cloud security architecture</span><span class="scope-check" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.2 4.8 8.4 9.5 3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></button>
-          <button type="button" class="scope-card" role="radio" aria-checked="false" tabindex="-1" data-value="Cryptography &amp; privacy review" style="--i:4"><span class="scope-card-title">Cryptography &amp; privacy review</span><span class="scope-check" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.2 4.8 8.4 9.5 3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></button>
-          <button type="button" class="scope-card" role="radio" aria-checked="false" tabindex="-1" data-value="Not sure yet — advise me" style="--i:5"><span class="scope-card-title">Not sure yet — advise me</span><span class="scope-check" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.2 4.8 8.4 9.5 3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></button>
+          <button type="button" class="scope-card selected" role="radio" aria-checked="true" tabindex="0" data-value="Full-stack development" style="--i:0"><span class="scope-card-title">Full-stack development</span><span class="scope-check" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.2 4.8 8.4 9.5 3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></button>
+          <button type="button" class="scope-card" role="radio" aria-checked="false" tabindex="-1" data-value="Web security" style="--i:1"><span class="scope-card-title">Web security</span><span class="scope-check" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.2 4.8 8.4 9.5 3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></button>
+          <button type="button" class="scope-card" role="radio" aria-checked="false" tabindex="-1" data-value="Network security" style="--i:2"><span class="scope-card-title">Network security</span><span class="scope-check" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.2 4.8 8.4 9.5 3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></button>
+          <button type="button" class="scope-card" role="radio" aria-checked="false" tabindex="-1" data-value="Web &amp; network penetration testing" style="--i:3"><span class="scope-card-title">Web &amp; network penetration testing</span><span class="scope-check" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.2 4.8 8.4 9.5 3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></button>
+          <button type="button" class="scope-card" role="radio" aria-checked="false" tabindex="-1" data-value="Cybersecurity research" style="--i:4"><span class="scope-card-title">Cybersecurity research</span><span class="scope-check" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.2 4.8 8.4 9.5 3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></button>
+          <button type="button" class="scope-card" role="radio" aria-checked="false" tabindex="-1" data-value="Other" style="--i:5"><span class="scope-card-title">Other</span><span class="scope-check" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 6.2 4.8 8.4 9.5 3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span></button>
             </div>
             <select id="f-scope" name="scope" class="scope-native" aria-hidden="true" tabindex="-1">
-                <option>Offensive security / pentest</option>
-                <option>Red team operation</option>
-                <option>Detection engineering</option>
-                <option>Cloud security architecture</option>
-                <option>Cryptography &amp; privacy review</option>
-                <option>Not sure yet — advise me</option>
+                <option>Full-stack development</option>
+                <option>Web security</option>
+                <option>Network security</option>
+                <option>Web &amp; network penetration testing</option>
+                <option>Cybersecurity research</option>
+                <option>Other</option>
             </select>
             </div>
-            <div class="field"><label for="f-msg">What should I know?</label><textarea id="f-msg" name="message" rows="4" required placeholder="Environment, timeline, compliance drivers, current worries…"></textarea></div>
-            <button class="btn btn-primary" type="submit" id="submitBtn">Send request →</button>
+            <div class="field"><label for="f-msg">Message</label><textarea id="f-msg" name="message" rows="4" required placeholder="A line or two about what you'd like to discuss…"></textarea></div>
+            <button class="btn btn-primary" type="submit" id="submitBtn">Send message →</button>
             <p class="form-note">Demo form — connect an email service or backend to receive submissions. Details never leave this page otherwise.</p>
           </div>
           <div class="form-success" id="formSuccess" role="status">
             <div class="ok">✓</div>
             <h3>Request received</h3>
-            <p class="f-sub" style="margin-bottom:0">Thanks — I'll reply within two working days with scope and next steps.</p>
+            <p class="f-sub" style="margin-bottom:0">Thanks — I'll reply by email.</p>
           </div>
         </form>
       </div>
@@ -787,9 +727,9 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
 
 <footer>
   <div class="foot">
-    <span class="f-meta">© 2026 <b>Elena Voss</b> · Amsterdam, NL · <b id="foot-clock">--:-- CET</b></span>
+    <span class="f-meta">© 2026 <b>Milad Babu</b> · Iran — Remote worldwide · <b id="foot-clock">--:-- IRST</b></span>
     <nav class="foot-links" aria-label="Footer">
-      <a href="#expertise">Expertise</a><a href="#work">Work</a><a href="#lab">Lab</a><a href="#contact">Contact</a>
+      <a href="#expertise">Skills</a><a href="#work">Projects</a><a href="#lab">Lab</a><a href="#contact">Contact</a>
     </nav>
     <a class="to-top" href="#top">Back to top ↑</a>
   </div>
@@ -818,9 +758,9 @@ const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matc
 
 /* ───────────────────────── NAV CLOCK ───────────────────────── */
 function tickClock(){
-  const t = new Date().toLocaleTimeString("en-GB",{hour12:false,timeZone:"Europe/Amsterdam"});
-  const c1=$("#nav-clock"); if(c1) c1.textContent=t+" CET";
-  const c2=$("#foot-clock"); if(c2) c2.textContent=t.slice(0,5)+" CET";
+  const t = new Date().toLocaleTimeString("en-GB",{hour12:false,timeZone:"Asia/Tehran"});
+  const c1=$("#nav-clock"); if(c1) c1.textContent=t+" IRST";
+  const c2=$("#foot-clock"); if(c2) c2.textContent=t.slice(0,5)+" IRST";
 }
 tickClock(); setInterval(tickClock,1000);
 
@@ -885,7 +825,7 @@ const stepIO = new IntersectionObserver(es=>{
 const stepsEl=$("#steps"); if(stepsEl) stepIO.observe(stepsEl);
 
 /* ───────────────────────── MARQUEE ───────────────────────── */
-const skills=["Offensive Security","Red Team Operations","Detection Engineering","Cloud Architecture","Threat Hunting","MITRE ATT&CK","Zero Trust","Cryptography","Incident Response","NIS2 · DORA · GDPR"];
+const skills=["Web Security","Network Security","Penetration Testing","Full-Stack Development","Secure Software Development","Cybersecurity Research"];
 const half = skills.map(s=>`<span><i>◆</i>${s}</span>`).join("");
 $("#marqueeTrack").innerHTML = half + half;
 
@@ -913,33 +853,33 @@ $$(".card").forEach(card=>{
 /* ───────────────────────── TERMINAL ───────────────────────── */
 const sessions={
   hunt:[
-    ["$ ","tp","evoss@ws:~/hunt — session started"],
+    ["$ ","tp","milad@ws:~/hunt — session started"],
     ["$ ","tp","nmap -sV perimeter.corp --top-ports 50"],
     ["→ ","td","22/tcp open  ssh (key-only, fail2ban active)"],
     ["→ ","td","443/tcp open nginx 1.24 — HTTP/2, HSTS ok"],
     ["! ","tw","8443/tcp open  legacy-admin — LAST SEEN 2019"],
-    ["$ ","tp","nikto -h https://perimeter.corp:8443"],
+    ["$ ","tp","scan the web root of the lab target"],
     ["→ ","td","[+] directory listing enabled on /backup"],
     ["✓ ","tp","path confirmed. escalating to ticket SEC-2214"],
     ["$ ","tp","hunt complete — 1 critical, 0 noise added"]
   ],
   detect:[
-    ["$ ","tp","sigma rule deploy — lsass_access_v3.yml"],
-    ["→ ","td","target: ProcessAccess GrantedAccess=0x1010"],
+    ["$ ","tp","detection test — suspicious process access"],
+    ["→ ","td","target: unexpected access to a protected process"],
     ["→ ","td","severity: critical · tactic: credential-access"],
-    ["$ ","tp","purple-team --simulate T1003.001"],
-    ["✓ ","tp","detected in 38s — ATT&CK T1003.001 covered"],
-    ["$ ","tp","coverage report --format mitre"],
-    ["→ ","td","techniques covered: 187 / 201 (93%)"],
-    ["$ ","tp","3 gaps queued for next sprint"]
+    ["$ ","tp","test-event --simulate suspicious-process-access"],
+    ["✓ ","tp","detected in 38s — test passed"],
+    ["$ ","tp","test report --format summary"],
+    ["→ ","td","result: alert fired as expected"],
+    ["$ ","tp","notes saved to lab log"]
   ],
   harden:[
-    ["$ ","tp","terraform plan — iam/hardening.tf"],
-    ["→ ","td","+ aws_iam_policy deny_root_user_console"],
-    ["→ ","td","+ s3 block_public_access (all accounts)"],
-    ["→ ","td","~ tls_policy: ELBSecurityPolicy-2016-08 → TLS13-2021"],
-    ["$ ","tp","apply --auto-approve=false"],
-    ["✓ ","tp","reviewed by platform-lead — approved"],
+    ["$ ","tp","review lab server — hardening checklist"],
+    ["→ ","td","+ password login disabled; key-only auth"],
+    ["→ ","td","+ admin ports restricted to local network"],
+    ["→ ","td","~ unused services stopped"],
+    ["$ ","tp","apply changes to the lab machine"],
+    ["✓ ","tp","changes noted in lab log"],
     ["$ ","tp","re-test scheduled: t+14d"]
   ]
 };
@@ -998,7 +938,7 @@ const feedEvents=[
   ["HIGH","sev-high","Credential stuffing burst — <b>12.4k attempts</b>, blocked at WAF"],
   ["MED","sev-med","Impossible travel: user <b>m.okafor</b> AMS → FRA in 9 min"],
   ["LOW","sev-low","New subdomain discovered: <b>staging-old.corp</b> (inactive)"],
-  ["MED","sev-med","EDR flagged unsigned driver load on <b>WS-4471</b>"],
+  ["MED","sev-med","Unsigned driver load reported on <b>WS-4471</b>"],
   ["LOW","sev-low","TLS cert expiring in 9 days: <b>api.partner.io</b>"],
   ["HIGH","sev-high","LSASS access attempt <b>contained</b> — host isolated"],
   ["MED","sev-med","CloudTrail: root-key use outside break-glass window"],
@@ -1018,7 +958,7 @@ for(let i=0;i<3;i++) pushFeed(true);
 setInterval(()=>{ if(!document.hidden) pushFeed(false); },5200);
 
 /* ───────────────────────── CONTACT FORM ───────────────────────── */
-/* engagement type — custom radio cards synced to the native select */
+/* topic selector — custom radio cards synced to the native select */
 const scopeSelect=$("#f-scope"), scopeCards=$$(".scope-card");
 function selectScope(card, focusIt){
   scopeCards.forEach(c=>{
@@ -1067,7 +1007,7 @@ $("#contactForm").addEventListener("submit",e=>{
   }
   const scopeVal = scopeSelect ? scopeSelect.value : "";
   const succSub = document.querySelector("#formSuccess .f-sub");
-  if(succSub) succSub.textContent = "Thanks — I'll reply within two working days with next steps" + (scopeVal ? " for: " + scopeVal + "." : ".");
+  if(succSub) succSub.textContent = "Thanks — I'll reply by email" + (scopeVal ? " about: " + scopeVal + "." : ".");
   $("#formFields").style.display="none";
   $("#formSuccess").classList.add("show");
 });
