@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin — Milad Babu</title>
+<meta name="robots" content="noindex, nofollow">
+<link rel="stylesheet" href="/admin/admin.css">
+<script src="/admin/admin.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">MB</span>
+    <span>Admin</span>
+    <span class="env-badge" id="envBadge">…</span>
+  </div>
+  <button class="btn btn-ghost" id="logoutBtn" type="button" hidden>Log out</button>
+</header>
+
+<main class="shell">
+  <!-- Initial setup (shown only when no passkey exists yet) -->
+  <section class="panel" id="setupSection" hidden>
+    <h1>Set up your passkey</h1>
+    <p class="muted">This site has no admin passkey yet. Enter the one-time bootstrap secret from the Cloudflare dashboard, then create a passkey with Windows Hello. After setup, delete the bootstrap secret.</p>
+    <label class="field">Bootstrap secret
+      <input id="bootstrapSecret" type="password" autocomplete="off" placeholder="One-time secret">
+    </label>
+    <label class="field">Display name
+      <input id="setupDisplayName" type="text" value="Admin" maxlength="80">
+    </label>
+    <label class="field">Passkey label
+      <input id="setupLabel" type="text" placeholder="e.g. Windows laptop — Firefox" maxlength="80">
+    </label>
+    <p class="error" id="setupError" role="alert" hidden></p>
+    <button class="btn btn-primary" id="setupBtn" type="button">Create passkey</button>
+  </section>
+
+  <!-- Login -->
+  <section class="panel" id="loginSection" hidden>
+    <h1>Sign in</h1>
+    <p class="muted">Use your admin passkey. Messages are only accessible after passkey sign-in.</p>
+    <p class="error" id="loginError" role="alert" hidden></p>
+    <button class="btn btn-primary" id="loginBtn" type="button">Sign in with passkey</button>
+    <button class="btn btn-ghost" id="showRecoveryBtn" type="button">Use a recovery code instead</button>
+    <div id="recoveryForm" hidden>
+      <label class="field">Recovery code
+        <input id="recoveryCode" type="text" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX-…">
+      </label>
+      <button class="btn" id="redeemBtn" type="button">Continue with recovery code</button>
+      <p class="muted small">A valid code lets you enroll a new passkey. It cannot read messages by itself.</p>
+    </div>
+  </section>
+
+  <!-- Recovery enrollment (scoped session; cannot read messages) -->
+  <section class="panel" id="recoverySection" hidden>
+    <h1>Add a new passkey</h1>
+    <p class="muted">Recovery verified. Create a new passkey to restore full sign-in access.</p>
+    <label class="field">Passkey label
+      <input id="recoveryLabel" type="text" placeholder="e.g. Windows laptop — Firefox (replacement)" maxlength="80">
+    </label>
+    <p class="error" id="recoveryError" role="alert" hidden></p>
+    <button class="btn btn-primary" id="recoveryEnrollBtn" type="button">Create passkey</button>
+  </section>
+
+  <!-- Dashboard -->
+  <section id="dashboard" hidden>
+    <div class="panel">
+      <h1>Messages</h1>
+      <div class="toolbar">
+        <input id="searchInput" type="search" placeholder="Search name, email, or message" aria-label="Search messages">
+        <select id="statusFilter" aria-label="Filter by status">
+          <option value="">All statuses</option>
+          <option value="new">New</option>
+          <option value="reviewed">Reviewed</option>
+          <option value="replied">Replied</option>
+          <option value="archived">Archived</option>
+        </select>
+        <button class="btn" id="searchBtn" type="button">Search</button>
+        <span class="spacer"></span>
+        <button class="btn btn-ghost" id="exportJsonBtn" type="button">Export JSON</button>
+        <button class="btn btn-ghost" id="exportCsvBtn" type="button">Export CSV</button>
+      </div>
+      <p class="error" id="dashError" role="alert" hidden></p>
+      <div class="messages" id="messagesList"></div>
+      <div class="pagination">
+        <button class="btn btn-ghost" id="prevPageBtn" type="button">Previous</button>
+        <span id="pageInfo">Page 1</span>
+        <button class="btn btn-ghost" id="nextPageBtn" type="button">Next</button>
+      </div>
+    </div>
+
+    <div class="panel" id="detailPanel" hidden>
+      <h2>Message</h2>
+      <dl class="detail-grid">
+        <dt>Name</dt><dd id="dName"></dd>
+        <dt>Email</dt><dd id="dEmail"></dd>
+        <dt>Topic</dt><dd id="dTopic"></dd>
+        <dt>Date</dt><dd id="dDate"></dd>
+        <dt>Status</dt><dd id="dStatusText"></dd>
+      </dl>
+      <pre class="message-body" id="dMessage"></pre>
+      <div class="toolbar">
+        <select id="dStatusSelect" aria-label="Message status">
+          <option value="new">New</option>
+          <option value="reviewed">Reviewed</option>
+          <option value="replied">Replied</option>
+          <option value="archived">Archived</option>
+        </select>
+        <button class="btn btn-primary" id="saveStatusBtn" type="button">Save status</button>
+        <span class="spacer"></span>
+        <button class="btn btn-danger" id="deleteBtn" type="button">Delete message</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Security</h2>
+      <h3>Passkeys</h3>
+      <ul class="credentials" id="credentialsList"></ul>
+      <label class="field">New passkey label
+        <input id="newCredLabel" type="text" placeholder="e.g. Backup security key" maxlength="80">
+      </label>
+      <button class="btn" id="addCredentialBtn" type="button">Add passkey</button>
+      <h3>Recovery codes</h3>
+      <p class="muted small">Regenerating revokes all unused codes and shows new ones once.</p>
+      <button class="btn btn-danger" id="regenCodesBtn" type="button">Regenerate recovery codes</button>
+    </div>
+  </section>
+
+  <!-- Recovery codes (shown once) -->
+  <section class="panel" id="codesSection" hidden>
+    <h1>Recovery codes — save them offline</h1>
+    <p class="muted">These codes are shown only once and cannot be retrieved later. Print them or store them in a secure offline location. Anyone with a code can enroll a new passkey, so treat them like passwords.</p>
+    <textarea id="codesText" rows="10" readonly spellcheck="false"></textarea>
+    <div class="toolbar">
+      <button class="btn" id="downloadCodesBtn" type="button">Download .txt</button>
+      <button class="btn btn-primary" id="ackCodesBtn" type="button">I have saved them offline</button>
+    </div>
+  </section>
+</main>
+</body>
+</html>

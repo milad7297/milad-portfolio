@@ -1,0 +1,15 @@
+# Local development only — copy to .dev.vars (gitignored) for `wrangler dev`.
+# WARNING: the placeholder values below are PUBLIC and known. Generate fresh,
+# long random secrets per environment and never deploy with these values.
+# BOOTSTRAP_SECRET gates first-admin registration, so a known value left in
+# place on a real deployment would let anyone register as admin first.
+BOOTSTRAP_SECRET=replace-with-a-long-random-secret-32-plus-chars
+SESSION_SECRET=replace-with-a-long-random-secret-32-plus-chars
+IP_HASH_SECRET=replace-with-a-long-random-secret-32-plus-chars
+
+# Local WebAuthn values override wrangler.jsonc vars during `wrangler dev`.
+# Browse http://localhost:8787 locally so Origin and RP_ID match exactly.
+ENVIRONMENT=local
+RP_ID=localhost
+ORIGIN=http://localhost:8787
+RP_NAME=Milad Babu Admin (local)

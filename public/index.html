@@ -335,6 +335,8 @@ body.dragging,body.dragging *{user-select:none!important;-webkit-user-select:non
 .form h3{font-size:19px;font-weight:700;margin-bottom:6px}
 .form .f-sub{color:var(--muted);font-size:13.5px;margin-bottom:26px}
 .field{margin-bottom:18px;position:relative}
+.hp-field{position:absolute!important;left:-9999px!important;top:auto!important;width:1px;height:1px;overflow:hidden}
+.form-error{margin:0 0 14px;color:#f2a9a9;font-size:14px;line-height:1.5}
 .field label{display:block;font-family:var(--font);font-size:9.5px;letter-spacing:.22em;text-transform:uppercase;color:var(--muted2);margin-bottom:9px}
 .field input,.field select,.field textarea{width:100%;background:rgba(255,255,255,.02);border:1px solid var(--line);border-radius:12px;color:var(--text);font-family:var(--font);font-size:15px;padding:14px 16px;transition:border-color .25s ease,background .25s ease,box-shadow .25s ease;resize:vertical}
 .field input:hover,.field textarea:hover{border-color:rgba(255,255,255,.22);background:rgba(255,255,255,.04)}
@@ -711,8 +713,10 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
             </select>
             </div>
             <div class="field"><label for="f-msg">Message</label><textarea id="f-msg" name="message" rows="4" required placeholder="A line or two about what you'd like to discuss…"></textarea></div>
+            <div class="hp-field" aria-hidden="true"><label>Website<input id="f-website" name="website" type="text" autocomplete="off" tabindex="-1"></label></div>
+            <p class="form-error" id="formError" role="alert" hidden></p>
             <button class="btn btn-primary" type="submit" id="submitBtn">Send message →</button>
-            <p class="form-note">Demo form — connect an email service or backend to receive submissions. Details never leave this page otherwise.</p>
+            <p class="form-note">Stored privately in the site database and read by Milad. This form does not send email automatically.</p>
           </div>
           <div class="form-success" id="formSuccess" role="status">
             <div class="ok">✓</div>
@@ -994,10 +998,15 @@ if(scopeGridEl){
   } else { scopeGridEl.classList.add("in"); }
 }
 
-$("#contactForm").addEventListener("submit",e=>{
+$("#contactForm").addEventListener("submit",async e=>{
   e.preventDefault();
+  const errorEl=document.getElementById("formError");
+  if(errorEl){errorEl.hidden=true;errorEl.textContent="";}
   const name=$("#f-name").value.trim(), email=$("#f-email").value.trim(), msg=$("#f-msg").value.trim();
-  if(!name||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||!msg){
+  const scopeVal = scopeSelect ? scopeSelect.value : "";
+  const websiteEl=document.getElementById("f-website");
+  const website=websiteEl ? websiteEl.value : "";
+  if(!name||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||!msg||!scopeVal){
     ["f-name","f-email","f-msg"].forEach(id=>{
       const f=document.getElementById(id);
       const bad = id==="f-email" ? !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) : !f.value.trim();
@@ -1005,11 +1014,35 @@ $("#contactForm").addEventListener("submit",e=>{
     });
     return;
   }
-  const scopeVal = scopeSelect ? scopeSelect.value : "";
-  const succSub = document.querySelector("#formSuccess .f-sub");
-  if(succSub) succSub.textContent = "Thanks — I'll reply by email" + (scopeVal ? " about: " + scopeVal + "." : ".");
-  $("#formFields").style.display="none";
-  $("#formSuccess").classList.add("show");
+  const btn=$("#submitBtn");
+  const originalLabel=btn ? btn.textContent : "";
+  if(btn){btn.disabled=true;btn.textContent="Sending\u2026";}
+  try{
+    const res=await fetch("/api/contact",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name,email,topic:scopeVal,message:msg,website})});
+    if(!res.ok){
+      let fields={};
+      try{const data=await res.json();fields=data.fields||{};}catch{}
+      const fieldMap={name:"#f-name",email:"#f-email",topic:"#f-scope",message:"#f-msg"};
+      Object.keys(fields).forEach(key=>{
+        const sel=fieldMap[key];
+        const el=sel ? document.querySelector(sel) : null;
+        if(el) el.style.borderColor="rgba(255,120,120,.65)";
+      });
+      if(errorEl){
+        errorEl.textContent = res.status===429 ? "Too many attempts \u2014 please wait a little and try again." : "Could not send your message. Please check the fields and try again.";
+        errorEl.hidden=false;
+      }
+      return;
+    }
+    const succSub = document.querySelector("#formSuccess .f-sub");
+    if(succSub) succSub.textContent = "Thanks \u2014 I'll reply by email" + (scopeVal ? " about: " + scopeVal + "." : ".");
+    $("#formFields").style.display="none";
+    $("#formSuccess").classList.add("show");
+  }catch{
+    if(errorEl){errorEl.textContent="Could not send your message. Please check your connection and try again.";errorEl.hidden=false;}
+  }finally{
+    if(btn){btn.disabled=false;btn.textContent=originalLabel;}
+  }
 });
 
 /* ───────────────────────── SCROLL STATE ───────────────────────── */
