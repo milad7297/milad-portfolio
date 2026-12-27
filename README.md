@@ -170,9 +170,19 @@ Mark this section verified only after completing it on the staging deployment.
 - App export is capped at 10,000 messages; truncation is reported (`truncated`
   in JSON, `x-export-truncated` header in CSV). Use D1 export for full backups.
 
+## Status (Stage 3)
+
+Staging is deployed on Cloudflare Free:
+`https://milad-portfolio-staging.miladbabo836.workers.dev` with its own D1
+(`portfolio-contact-staging`, real ID in `wrangler.staging.jsonc`). Verified
+end-to-end with scripted ceremonies and browser tests; synthetic staging data
+was wiped afterwards (`initialized: false`). Remaining gate: the owner's real
+Windows Hello/Firefox enrollment above — set your own `BOOTSTRAP_SECRET` on
+the staging Worker first, enroll, then delete it.
+
 ## Not yet done (future stages, require approval)
 
-Create remote D1 databases and set real IDs; set Worker secrets
-(`BOOTSTRAP_SECRET`, `SESSION_SECRET`, `IP_HASH_SECRET`) per environment;
-deploy staging; complete the hardware verification above on the owner's
-laptop; only then production deploy + DNS cutover.
+Select the final production domain (`milad.xyz.ci` is development/testing
+only); create the production D1 and set its real ID in `wrangler.jsonc`; set
+per-environment secrets; production deploy + DNS cutover — only after the
+hardware verification passes on staging.

@@ -4,6 +4,7 @@
   "main": "src/worker.js",
   "compatibility_date": "2026-05-03",
   "workers_dev": true,
+  "preview_urls": false,
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
@@ -15,18 +16,16 @@
     {
       "binding": "DB",
       "database_name": "portfolio-contact-staging",
-      // WARNING: placeholder zero UUID below. Replace with the real staging
-      // D1 database_id before deploying. The zero ID binds to no database, so
-      // deploys fail closed until set. Never reuse the production database_id
-      // here, and replace the RP_ID/ORIGIN placeholders in "vars" as well.
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      // Real staging database (created Stage 3). Never reuse the production
+      // database_id here.
+      "database_id": "6c37b37f-5a14-4aa4-bbf9-536018f5a014",
       "migrations_dir": "migrations"
     }
   ],
   "vars": {
     "ENVIRONMENT": "staging",
-    "RP_ID": "REPLACE_WITH_STAGING_WORKERS_DEV_HOSTNAME",
-    "ORIGIN": "https://REPLACE_WITH_STAGING_WORKERS_DEV_HOSTNAME",
+    "RP_ID": "milad-portfolio-staging.miladbabo836.workers.dev",
+    "ORIGIN": "https://milad-portfolio-staging.miladbabo836.workers.dev",
     "RP_NAME": "Milad Babu Admin (staging)"
   }
 }
