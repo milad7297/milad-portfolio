@@ -4,6 +4,7 @@
   "main": "src/worker.js",
   "compatibility_date": "2026-05-03",
   "workers_dev": false,
+  "preview_urls": false,
   "routes": [
     { "pattern": "milad.xyz.ci", "custom_domain": true }
   ],

@@ -132,29 +132,28 @@ killed in the milliseconds between the user INSERT and the credential INSERT,
 no rollback runs and case 1 applies. Probability is negligible for a one-time
 setup; the remedy above is deterministic.
 
-## Passkey hardware verification (owner — NOT YET VERIFIED)
+## Passkey hardware verification (owner — VERIFIED 2026-12-27)
 
-No local test can prove a real Windows Hello ceremony. On staging (real
-`RP_ID`/`ORIGIN`/secrets deployed), with Firefox current, Windows Hello PIN or
-biometric configured, and the per-site Windows Passkeys toggle on:
+Completed by the owner on the staging deployment (Firefox + Windows Hello),
+owner-confirmed:
 
-1. Record versions (Firefox, Windows build), Hello method, TPM presence,
-   extensions/managers; confirm `isUserVerifyingPlatformAuthenticatorAvailable()`
-   is true in the page on the staging origin.
-2. `/admin` setup: enter bootstrap secret, create passkey (Hello prompt must
-   appear; provider should be Windows Hello) — save recovery codes offline,
-   then delete the bootstrap secret.
-3. Sign in three times: normally, after a Firefox restart, and after a
-   Windows reboot.
-4. Cancellation: start sign-in, cancel the Hello prompt → no session created.
-5. Recovery: in a separate browser profile, redeem one unused recovery code,
-   enroll a new passkey, confirm full access; confirm reusing the code fails.
-6. Revocation: add a second passkey if available (or a second credential on
-   the same device), revoke the first → all sessions signed out; sign in with
-   the remaining passkey; confirm the last credential cannot be revoked.
-7. Record observed sign-count and backup-eligibility/state behavior.
+1. ✅ Initial Passkey registration via Windows Hello.
+2. ✅ Sign-in after logout; ✅ sign-in after fully closing/reopening Firefox;
+   ✅ sign-in after a Windows restart.
+3. ✅ Cancellation: cancelling the Hello prompt fails closed (generic error,
+   no session created).
+4. ✅ Recovery-code redemption verified by the owner; the staging
+   `BOOTSTRAP_SECRET` was deleted by the owner after enrollment
+   (`SESSION_SECRET`/`IP_HASH_SECRET` remain intact).
+5. Server-side revocation/last-credential behavior was verified in Stage 3
+   staging tests; a separate device-side revocation exercise was not
+   separately reported. Sign-count/backup-flag observations were not recorded
+   by the owner (server accepts authenticators that always report count 0).
 
-Mark this section verified only after completing it on the staging deployment.
+Original procedure was: record versions/Hello method; confirm
+`isUserVerifyingPlatformAuthenticatorAvailable()`; `/admin` setup with
+bootstrap secret and save recovery codes offline; three sign-ins; cancel test;
+recovery enrollment in a separate profile; revocation checks.
 
 ## Known limitations
 
@@ -176,13 +175,19 @@ Staging is deployed on Cloudflare Free:
 `https://milad-portfolio-staging.miladbabo836.workers.dev` with its own D1
 (`portfolio-contact-staging`, real ID in `wrangler.staging.jsonc`). Verified
 end-to-end with scripted ceremonies and browser tests; synthetic staging data
-was wiped afterwards (`initialized: false`). Remaining gate: the owner's real
-Windows Hello/Firefox enrollment above — set your own `BOOTSTRAP_SECRET` on
-the staging Worker first, enroll, then delete it.
+was wiped afterwards. The owner then completed the real Windows
+Hello/Firefox enrollment and test set above (see "Passkey hardware
+verification"); the staging `BOOTSTRAP_SECRET` was deleted by the owner
+afterwards.
+
+Stage 4: the owner has selected `milad.xyz.ci` as the production domain.
+Production infrastructure (separate D1, configuration, secrets) is being
+prepared in Phase B **without** deploying or attaching the domain; the
+production deploy itself is a later, separately authorized phase.
 
 ## Not yet done (future stages, require approval)
 
-Select the final production domain (`milad.xyz.ci` is development/testing
-only); create the production D1 and set its real ID in `wrangler.jsonc`; set
-per-environment secrets; production deploy + DNS cutover — only after the
-hardware verification passes on staging.
+Production deploy to `milad.xyz.ci` (custom-domain attach + DNS is handled by
+Cloudflare at deploy time for a zone already on the account) — requires its
+own authorization after Phase B completes. Optional future: move the Git
+repository to a remote (none configured today).

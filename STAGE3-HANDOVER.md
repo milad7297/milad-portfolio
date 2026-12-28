@@ -115,3 +115,20 @@ after this completes.
 Select final production domain (note: `milad.xyz.ci` is development/testing
 only) → create production D1 + set real IDs in `wrangler.jsonc` → per-env
 secrets → deploy → DNS cutover. None of this was touched in Stage 3.
+
+---
+
+## Addendum — 2026-12-28 (Stage 4 Phase B)
+
+The original verdict above is superseded by owner-confirmed results obtained
+after the Stage 3 handover (owner-reported, not re-executed by Arena):
+
+- Windows-restart Passkey sign-in: **successful** (owner-confirmed).
+- Recovery-code redemption: **verified successful** (owner-confirmed).
+- Staging `BOOTSTRAP_SECRET`: **deleted by the owner** after enrollment;
+  `SESSION_SECRET`/`IP_HASH_SECRET` remain intact.
+- Owner also selected `milad.xyz.ci` as the production domain for Stage 4.
+
+With these, all Phase E hardware gates are closed. Stage 3 is accepted as
+complete; Stage 4 Phase B prepares isolated production infrastructure
+(separate D1/config/secrets) without deploying or touching DNS.
