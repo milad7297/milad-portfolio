@@ -14,6 +14,7 @@ const JSON_HEADERS = {
   "cache-control": "no-store",
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
+  "strict-transport-security": "max-age=31536000; includeSubDomains",
 };
 
 export function jsonResponse(status, payload, headers = {}) {

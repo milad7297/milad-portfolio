@@ -13,7 +13,7 @@ export async function handleContact(request, env) {
 
   // Honeypot: bots that fill the invisible field are silently dropped.
   if (typeof body.website === "string" && body.website.trim().length > 0) {
-    console.error("event=contact_honeypot_drop code=dropped");
+    console.log("event=contact_honeypot_drop code=dropped");
     return jsonResponse(201, { ok: true });
   }
   if (body.website !== undefined && typeof body.website !== "string") {
@@ -46,6 +46,6 @@ export async function handleContact(request, env) {
     .bind(name, email, topic, message, now, now)
     .run();
 
-  console.error("event=contact_received code=stored");
+  console.log("event=contact_received code=stored");
   return jsonResponse(201, { ok: true });
 }
