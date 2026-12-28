@@ -22,7 +22,7 @@
       // WARNING: placeholder zero UUID below. Replace with the real production
       // D1 database_id before deploying. The zero ID binds to no database, so
       // deploys fail closed until set. Never reuse the staging database_id here.
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "bc332eb5-8762-4b19-96b6-e1d796a2a6fe",
       "migrations_dir": "migrations"
     }
   ],
