@@ -38,3 +38,31 @@ export function cmsAuditStatement(
 export async function commitWithAudit(db, mutationStatement, auditStatement) {
   return db.batch([mutationStatement, auditStatement]);
 }
+
+// Conditional variant for state-guarded mutations (final hardening F2):
+// the audit row is inserted only if `conditionSql` holds at audit-insert
+// time within the same batch — i.e. only when the preceding conditional
+// UPDATE/DELETE actually applied (changes = 1). If the guard predicate
+// stopped the mutation (concurrent state change), both statements apply
+// zero changes, so no unaudited mutation and no spurious audit row can
+// commit. `conditionSql` is a trusted internal fragment (e.g.
+// "EXISTS (SELECT 1 FROM media WHERE id = ? AND updated_at = ?)"); all
+// values are bound parameters via `conditionBinds`. Callers must still
+// inspect both statements' change counts and map a zero-change batch to a
+// deterministic error by reloading current state.
+export function cmsConditionalAuditStatement(
+  db,
+  { actorUserId, action, targetType, targetId = null, metadata = {}, conditionSql, conditionBinds = [] },
+) {
+  if (!isPlainObject(metadata)) throw new TypeError("cms audit metadata must be a plain object");
+  if (typeof conditionSql !== "string" || conditionSql.trim() === "") {
+    throw new TypeError("cms conditional audit requires a conditionSql fragment");
+  }
+  const binds = [actorUserId ?? null, action, targetType, targetId, JSON.stringify(metadata), nowSeconds(), ...conditionBinds];
+  return db
+    .prepare(
+      `INSERT INTO cms_audit_log (actor_user_id, action, target_type, target_id, metadata, created_at)
+       SELECT ?, ?, ?, ?, ?, ? WHERE ${conditionSql}`,
+    )
+    .bind(...binds);
+}

@@ -23,6 +23,8 @@ import {
   handlePatchAdminArticle,
   handlePatchAdminProject,
   handlePatchAdminSiteContent,
+  handlePurgeAdminArticle,
+  handlePurgeAdminProject,
   handlePreviewAdminArticle,
   handlePublishAdminArticle,
   handlePublishAdminProject,
@@ -40,6 +42,8 @@ import {
   handleListAdminMedia,
   handlePatchAdminMedia,
   handlePublicMedia,
+  handlePurgeAdminMedia,
+  handleReplaceAdminMedia,
   handleRestoreAdminMedia,
   handleSoftDeleteAdminMedia,
   handleUploadMedia,
@@ -111,6 +115,7 @@ const ROUTES = [
   ["POST", /^\/api\/admin\/projects\/(\d+)\/unpublish$/, (request, env, params) => handleUnpublishAdminProject(request, env, params)],
   ["POST", /^\/api\/admin\/projects\/(\d+)\/archive$/, (request, env, params) => handleArchiveAdminProject(request, env, params)],
   ["POST", /^\/api\/admin\/projects\/(\d+)\/restore$/, (request, env, params) => handleRestoreAdminProject(request, env, params)],
+  ["POST", /^\/api\/admin\/projects\/(\d+)\/purge$/, (request, env, params) => handlePurgeAdminProject(request, env, params)],
 
   ["GET", /^\/api\/admin\/articles$/, (request, env) => handleListAdminArticles(request, env)],
   ["POST", /^\/api\/admin\/articles$/, (request, env) => handleCreateAdminArticle(request, env)],
@@ -122,6 +127,7 @@ const ROUTES = [
   ["POST", /^\/api\/admin\/articles\/(\d+)\/archive$/, (request, env, params) => handleArchiveAdminArticle(request, env, params)],
   ["POST", /^\/api\/admin\/articles\/(\d+)\/restore$/, (request, env, params) => handleRestoreAdminArticle(request, env, params)],
   ["POST", /^\/api\/admin\/articles\/(\d+)\/preview$/, (request, env, params) => handlePreviewAdminArticle(request, env, params)],
+  ["POST", /^\/api\/admin\/articles\/(\d+)\/purge$/, (request, env, params) => handlePurgeAdminArticle(request, env, params)],
 
   ["GET", /^\/api\/admin\/site-content$/, (request, env) => handleListAdminSiteContent(request, env)],
   ["PATCH", /^\/api\/admin\/site-content\/([^/]+)$/, (request, env, params) => handlePatchAdminSiteContent(request, env, params)],
@@ -134,6 +140,8 @@ const ROUTES = [
   ["PATCH", /^\/api\/admin\/media\/(\d+)$/, (request, env, params) => handlePatchAdminMedia(request, env, params)],
   ["DELETE", /^\/api\/admin\/media\/(\d+)$/, (request, env, params) => handleSoftDeleteAdminMedia(request, env, params)],
   ["POST", /^\/api\/admin\/media\/(\d+)\/restore$/, (request, env, params) => handleRestoreAdminMedia(request, env, params)],
+  ["POST", /^\/api\/admin\/media\/(\d+)\/replace$/, (request, env, params) => handleReplaceAdminMedia(request, env, params)],
+  ["POST", /^\/api\/admin\/media\/(\d+)\/purge$/, (request, env, params) => handlePurgeAdminMedia(request, env, params)],
 
   ["GET", /^\/api\/admin\/credentials$/, (request, env) => handleCredentialsList(request, env)],
   ["POST", /^\/api\/admin\/credentials\/register\/options$/, (request, env) => handleCredentialRegisterOptions(request, env)],

@@ -11,8 +11,8 @@
 // (Cache-Control: no-store).
 
 import { ApiError, assertSameOrigin, jsonResponse, readJsonBody } from "./http.js";
-import { requireFullSession } from "./auth.js";
-import { cmsAuditStatement, commitWithAudit } from "./cms-audit.js";
+import { consumeStepUp, requireFullSession } from "./auth.js";
+import { cmsAuditStatement, cmsConditionalAuditStatement, commitWithAudit } from "./cms-audit.js";
 import { fetchPublicMediaByIds, parseGalleryIds } from "./media.js";
 import { consumeRateLimit, limitFromEnv } from "./ratelimit.js";
 import { escapeLike, nowSeconds, parsePositiveInt, truncateUtf8 } from "./util.js";
@@ -274,8 +274,8 @@ export async function handlePublicSiteContent(request, env) {
 // Authorization: full passkey session required everywhere (recovery sessions
 // are denied by requireFullSession); every mutation additionally requires
 // exact same Origin, a CSRF token, and the admin_mutation rate limit — the
-// same machinery as message mutations. Purge (step-up) and media endpoints
-// are intentionally absent in Phase 3. All SQL is parameterized; every
+// same machinery as message mutations. Permanent purge (final hardening)
+// additionally requires a fresh single-use step-up. All SQL is parameterized; every
 // mutation commits with its cms_audit_log row in one D1 batch (fail-closed).
 //
 // Mass-assignment policy: writable fields are allowlisted per resource.
@@ -307,6 +307,11 @@ function isPlainObj(value) {
 
 function invalidFields(fields) {
   return new ApiError(400, "invalid_fields", { fields });
+}
+
+// True only when both statements of a mutation+audit batch applied one row.
+function batchPairApplied(results) {
+  return results?.[0]?.meta?.changes === 1 && results?.[1]?.meta?.changes === 1;
 }
 
 // Returns the trimmed/normalized string, or null when invalid (wrong type,
@@ -382,6 +387,7 @@ const PROJECT_ORDER = ["slug", "title", "summary", "description", "technologies"
 const ARTICLE_ORDER = ["slug", "title", "excerpt", "body", "categories", "cover_media_id", "seo_title", "seo_description", "published_at"];
 
 function collectUnknownKeys(body, allowed, ignored, fields) {
+  // `fields` is null-prototype at every call site (F3).
   for (const key of Object.keys(body)) {
     if (!allowed.includes(key) && !ignored.includes(key)) fields[key] = "unknown_field";
   }
@@ -391,7 +397,7 @@ function collectUnknownKeys(body, allowed, ignored, fields) {
 // (JSON columns pre-serialized), the provided field names (spec order, for
 // audit), collected field errors, and the provided media references.
 function parseProjectFields(body, { partial }) {
-  const fields = {};
+  const fields = Object.create(null);
   const values = {};
   const provided = [];
   const has = (key) => Object.hasOwn(body, key);
@@ -445,7 +451,7 @@ function parseProjectFields(body, { partial }) {
 }
 
 function parseArticleFields(body, { partial }) {
-  const fields = {};
+  const fields = Object.create(null);
   const values = {};
   const provided = [];
   const has = (key) => Object.hasOwn(body, key);
@@ -848,6 +854,48 @@ export async function handleRestoreAdminProject(request, env, params) {
   return jsonResponse(200, { project, media_ref_warnings: mediaRefWarnings });
 }
 
+// Permanent purge (final hardening): step-up required, only from the
+// soft-deleted state. Hard-deletes only the project row atomically with
+// its audit row; media rows/objects are never touched (gallery is JSON,
+// cover is an FK to media — neither cascades here). The conditional audit
+// insert fires only if the row is actually gone at audit time in the same
+// batch, so a restore racing the purge cannot produce a purge audit for a
+// row that survived.
+export async function handlePurgeAdminProject(request, env, params) {
+  const { db, session } = await requireAdminMutation(request, env);
+  const id = adminId(params);
+  const row = await getProjectRow(db, id);
+  if (!row) throw new ApiError(404, "not_found");
+  if (row.deleted_at === null || row.deleted_at === undefined) throw new ApiError(409, "not_soft_deleted");
+  await consumeStepUp(db, session);
+
+  const stmt = db
+    .prepare("DELETE FROM projects WHERE id = ? AND deleted_at IS NOT NULL")
+    .bind(id);
+  const audit = cmsConditionalAuditStatement(db, {
+    actorUserId: session.user_id,
+    action: "project_purged",
+    targetType: "project",
+    targetId: id,
+    metadata: {
+      slug: row.slug,
+      cover_media_id: row.cover_media_id ?? null,
+      gallery_media_ids: parseGalleryIds(row.gallery),
+    },
+    conditionSql: "NOT EXISTS (SELECT 1 FROM projects WHERE id = ?)",
+    conditionBinds: [id],
+  });
+  const results = await commitWithAudit(db, stmt, audit);
+  if (!batchPairApplied(results)) {
+    const current = await getProjectRow(db, id);
+    if (!current && results?.[1]?.meta?.changes === 1) return jsonResponse(200, { ok: true });
+    if (!current) throw new ApiError(409, "conflict");
+    if (current.deleted_at === null || current.deleted_at === undefined) throw new ApiError(409, "not_soft_deleted");
+    throw new ApiError(409, "conflict");
+  }
+  return jsonResponse(200, { ok: true });
+}
+
 // ------------------------------------------------------------------ articles
 
 export async function handleListAdminArticles(request, env) {
@@ -1068,6 +1116,40 @@ export async function handleRestoreAdminArticle(request, env, params) {
   return jsonResponse(200, { article, media_ref_warnings: mediaRefWarnings });
 }
 
+export async function handlePurgeAdminArticle(request, env, params) {
+  const { db, session } = await requireAdminMutation(request, env);
+  const id = adminId(params);
+  const row = await getArticleRow(db, adminId(params));
+  if (!row) throw new ApiError(404, "not_found");
+  if (row.deleted_at === null || row.deleted_at === undefined) throw new ApiError(409, "not_soft_deleted");
+  await consumeStepUp(db, session);
+
+  const stmt = db
+    .prepare("DELETE FROM articles WHERE id = ? AND deleted_at IS NOT NULL")
+    .bind(id);
+  const audit = cmsConditionalAuditStatement(db, {
+    actorUserId: session.user_id,
+    action: "article_purged",
+    targetType: "article",
+    targetId: id,
+    metadata: {
+      slug: row.slug,
+      cover_media_id: row.cover_media_id ?? null,
+    },
+    conditionSql: "NOT EXISTS (SELECT 1 FROM articles WHERE id = ?)",
+    conditionBinds: [id],
+  });
+  const results = await commitWithAudit(db, stmt, audit);
+  if (!batchPairApplied(results)) {
+    const current = await getArticleRow(db, id);
+    if (!current && results?.[1]?.meta?.changes === 1) return jsonResponse(200, { ok: true });
+    if (!current) throw new ApiError(409, "conflict");
+    if (current.deleted_at === null || current.deleted_at === undefined) throw new ApiError(409, "not_soft_deleted");
+    throw new ApiError(409, "conflict");
+  }
+  return jsonResponse(200, { ok: true });
+}
+
 // Authenticated preview: returns the public-shape serialization (drafts and
 // future-scheduled included) to the admin only. Read-only: no audit row.
 // Still a POST, so same-origin + CSRF are enforced like every CMS POST.
@@ -1112,7 +1194,7 @@ export async function handlePatchAdminSiteContent(request, env, params) {
   const def = SITE_CONTENT_REGISTRY[key];
 
   const body = await readJsonBody(request, { maxBytes: SITE_CONTENT_BODY_MAX_BYTES });
-  const fields = {};
+  const fields = Object.create(null); // F3: safe own-property handling
   for (const bodyKey of Object.keys(body)) {
     if (bodyKey !== "value" && bodyKey !== "lang") fields[bodyKey] = "unknown_field";
   }

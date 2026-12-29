@@ -130,6 +130,26 @@ class FakeDB {
       this.sessions.push(row);
       return { success: true, meta: { changes: 1, last_row_id: 0 } };
     }
+    if (sql.includes("INSERT INTO cms_audit_log") && sql.includes(" SELECT ?, ?, ?, ?, ?, ? WHERE ")) {
+      if (this.failAuditInsert) throw new Error("simulated audit insert failure");
+      const cond = sql.slice(sql.indexOf(" WHERE ") + 7);
+      let pass;
+      if (cond.startsWith("NOT EXISTS (SELECT 1 FROM media")) {
+        pass = !this.media.some((r) => r.id === p[6]);
+      } else if (cond.includes("deleted_at = ?")) {
+        const row = this.media.find((r) => r.id === p[6]);
+        pass = Boolean(row && row.deleted_at === p[7]);
+      } else if (cond.includes("updated_at = ?")) {
+        const row = this.media.find((r) => r.id === p[6]);
+        pass = Boolean(row && !row.deleted_at && row.updated_at === p[7]);
+      } else {
+        throw new Error("FakeDB: unhandled conditional audit: " + cond);
+      }
+      if (!pass) return { success: true, meta: { changes: 0 } };
+      const row = { id: this.nextAuditId++, actor_user_id: p[0], action: p[1], target_type: p[2], target_id: p[3], metadata: p[4], created_at: p[5] };
+      this.audit.push(row);
+      return { success: true, meta: { changes: 1, last_row_id: row.id } };
+    }
     if (sql.includes("INSERT INTO cms_audit_log")) {
       if (this.failAuditInsert) throw new Error("simulated audit insert failure");
       const cols = parseCols(sql);
@@ -152,10 +172,39 @@ class FakeDB {
       return { success: true, meta: { changes: 1, last_row_id: row.id } };
     }
     if (sql.startsWith("UPDATE media")) {
+      if (sql.includes("AND (? <> ''")) {
+        // PATCH: [alt,caption,display,now,id,expectedUpdatedAt,newAlt,projCoverId,projGalleryId,now,artCoverId]
+        const row = this.media.find((r) => r.id === p[4]);
+        if (!row || row.deleted_at || row.updated_at !== p[5]) return { success: true, meta: { changes: 0 } };
+        if (p[6] === "" && this.publishedRefCount(p[4], p[9]) > 0) return { success: true, meta: { changes: 0 } };
+        applySet(row, sql, p);
+        return { success: true, meta: { changes: 1 } };
+      }
+      if (sql.includes("SET deleted_at = ?") && sql.includes("json_each(projects.gallery)")) {
+        // soft-delete: [now,now,id,projCoverId,projGalleryId,now,artCoverId]
+        const row = this.media.find((r) => r.id === p[2]);
+        if (!row || row.deleted_at) return { success: true, meta: { changes: 0 } };
+        if (this.publishedRefCount(p[2], p[5]) > 0) return { success: true, meta: { changes: 0 } };
+        applySet(row, sql, p);
+        return { success: true, meta: { changes: 1 } };
+      }
+      if (sql.includes("deleted_at IS NOT NULL AND deleted_at > ?")) {
+        const row = this.media.find((r) => r.id === p[1]);
+        if (!row || !row.deleted_at || !(row.deleted_at > p[2])) return { success: true, meta: { changes: 0 } };
+        applySet(row, sql, p);
+        return { success: true, meta: { changes: 1 } };
+      }
       const id = p[p.length - 1];
       const row = this.media.find((r) => r.id === id);
       if (!row) return { success: true, meta: { changes: 0 } };
       applySet(row, sql, p);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("DELETE FROM media")) {
+      const [id, threshold] = p;
+      const idx = this.media.findIndex((r) => r.id === id && r.deleted_at !== null && r.deleted_at !== undefined && r.deleted_at <= threshold);
+      if (idx === -1) return { success: true, meta: { changes: 0 } };
+      this.media.splice(idx, 1);
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.includes("INSERT INTO projects")) {
@@ -207,6 +256,34 @@ class FakeDB {
       return { success: true, meta: { changes: 0 } };
     }
     throw new Error("FakeDB: unhandled run SQL: " + sql);
+  }
+
+  publishedRefCount(id, now) {
+    let count = 0;
+    for (const pr of this.projects) {
+      if (pr.deleted_at || pr.status !== "published") continue;
+      if (pr.cover_media_id === id) count++;
+      if (parseGalleryIdsFake(pr.gallery).includes(id)) count++;
+    }
+    for (const a of this.articles) {
+      if (a.deleted_at || a.status !== "published") continue;
+      if (a.published_at === null || a.published_at === undefined || a.published_at > now) continue;
+      if (a.cover_media_id === id) count++;
+    }
+    return count;
+  }
+
+  mediaFiltered(stmt) {
+    const { sql, params: p } = stmt;
+    let rows = [...this.media];
+    let idx = 0;
+    if (sql.includes("deleted_at IS NULL")) rows = rows.filter((r) => !r.deleted_at);
+    if (sql.includes("content_type = ?")) { const t = p[idx++]; rows = rows.filter((r) => r.content_type === t); }
+    if (sql.includes("LIKE")) {
+      const raw = unescapeLikePattern(p[idx]).toLowerCase();
+      rows = rows.filter((r) => `${r.display_name} ${r.object_key}`.toLowerCase().includes(raw));
+    }
+    return rows;
   }
 
   projectsFiltered(stmt) {
@@ -290,6 +367,7 @@ class FakeDB {
       if (sql.includes("FROM projects")) return { total: this.projectsFiltered(stmt).length };
       if (sql.includes("FROM articles")) return { total: this.articlesFiltered(stmt).length };
       if (sql.includes("FROM cms_audit_log")) return { total: this.auditFiltered(stmt).length };
+      if (sql.includes("FROM media")) return { total: this.mediaFiltered(stmt).length };
     }
     if (sql.includes("FROM projects") && sql.includes("json_each(projects.gallery)")) {
       const mediaId = p[0];
@@ -373,16 +451,9 @@ class FakeDB {
         const onlyLive = sql.includes("deleted_at IS NULL");
         return { results: this.media.filter((r) => ids.has(r.id) && (!onlyLive || !r.deleted_at)).map((r) => ({ ...r })) };
       }
-      let rows = [...this.media];
-      let idx = 0;
-      if (sql.includes("deleted_at IS NULL")) rows = rows.filter((r) => !r.deleted_at);
-      if (sql.includes("content_type = ?")) { const t = p[idx++]; rows = rows.filter((r) => r.content_type === t); }
-      if (sql.includes("LIKE")) {
-        const raw = unescapeLikePattern(p[idx]).toLowerCase();
-        rows = rows.filter((r) => `${r.display_name} ${r.object_key}`.toLowerCase().includes(raw));
-      }
+      const rows = this.mediaFiltered(stmt);
       rows.sort((a, b) => (b.created_at - a.created_at) || (b.id - a.id));
-      return { results: rows.map((r) => ({ ...r })) };
+      return { results: paginate(rows).map((r) => ({ ...r })) };
     }
     if (sql.includes("FROM site_content")) {
       return { results: this.siteContent.filter((r) => r.lang === "en").map((r) => ({ ...r })) };

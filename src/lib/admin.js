@@ -1,9 +1,13 @@
 // Protected admin message APIs. Every handler independently requires a full
 // session; mutations additionally require CSRF + exact Origin. All queries are
 // parameterized. Message/author data is returned only over these endpoints.
+// Status changes, deletion, and export now commit a cms_audit_log row
+// atomically with the mutation (final hardening): metadata carries only
+// statuses/counts — never message content, names, or addresses.
 
 import { requireFullSession, validateCsrf } from "./auth.js";
 import { ApiError, assertSameOrigin, jsonResponse, readJsonBody } from "./http.js";
+import { cmsAuditStatement, cmsConditionalAuditStatement, commitWithAudit } from "./cms-audit.js";
 import { MESSAGE_STATUSES } from "./validation.js";
 import { escapeLike, nowSeconds, parsePositiveInt, truncateUtf8 } from "./util.js";
 
@@ -19,6 +23,10 @@ function messageId(params) {
 }
 
 const PUBLIC_COLUMNS = "id, name, email, topic, message, status, created_at, updated_at";
+
+function batchPairApplied(results) {
+  return results?.[0]?.meta?.changes === 1 && results?.[1]?.meta?.changes === 1;
+}
 
 export async function handleListMessages(request, env) {
   const db = requireDb(env);
@@ -84,34 +92,66 @@ export async function handlePatchMessage(request, env, params) {
   assertSameOrigin(request, env);
   const db = requireDb(env);
   const session = await requireFullSession(request, env, { csrf: true });
-  void session;
   const body = await readJsonBody(request, { maxBytes: 4096 });
   const id = messageId(params);
   if (!MESSAGE_STATUSES.includes(body.status)) throw new ApiError(400, "invalid_status");
 
-  const updated = await db
-    .prepare(
-      `UPDATE messages SET status = ?, updated_at = ? WHERE id = ?
-       RETURNING ${PUBLIC_COLUMNS}`,
-    )
-    .bind(body.status, nowSeconds(), id)
-    .first();
-  if (!updated) throw new ApiError(404, "not_found");
-  return jsonResponse(200, { message: updated });
+  const prev = await db.prepare(`SELECT ${PUBLIC_COLUMNS} FROM messages WHERE id = ?`).bind(id).first();
+  if (!prev) throw new ApiError(404, "not_found");
+
+  const now = nowSeconds();
+  const stmt = db
+    .prepare("UPDATE messages SET status = ?, updated_at = ? WHERE id = ? AND status = ?")
+    .bind(body.status, now, id, prev.status);
+  const audit = cmsConditionalAuditStatement(db, {
+    actorUserId: session.user_id,
+    action: "message_status_changed",
+    targetType: "message",
+    targetId: id,
+    metadata: { from: prev.status, to: body.status },
+    conditionSql: "EXISTS (SELECT 1 FROM messages WHERE id = ? AND status = ? AND updated_at = ?)",
+    conditionBinds: [id, body.status, now],
+  });
+  const results = await commitWithAudit(db, stmt, audit);
+  if (!batchPairApplied(results)) {
+    const current = await db.prepare("SELECT id FROM messages WHERE id = ?").bind(id).first();
+    if (!current) throw new ApiError(404, "not_found");
+    throw new ApiError(409, "conflict");
+  }
+  return jsonResponse(200, { message: { ...prev, status: body.status, updated_at: now } });
 }
 
 export async function handleDeleteMessage(request, env, params) {
   assertSameOrigin(request, env);
   const db = requireDb(env);
-  await requireFullSession(request, env, { csrf: true });
+  const session = await requireFullSession(request, env, { csrf: true });
   const body = await readJsonBody(request, { maxBytes: 1024 }).catch((error) => {
-    if (error instanceof ApiError && error.code === "invalid_json") return {};
+    // DELETE normally carries no body; tolerate absent/non-JSON bodies.
+    if (error instanceof ApiError && (error.code === "invalid_json" || error.code === "unsupported_media_type")) return {};
     throw error;
   });
   void body;
   const id = messageId(params);
-  const result = await db.prepare("DELETE FROM messages WHERE id = ?").bind(id).run();
-  if (!result?.meta || result.meta.changes !== 1) throw new ApiError(404, "not_found");
+  const prev = await db.prepare("SELECT id, status FROM messages WHERE id = ?").bind(id).first();
+  if (!prev) throw new ApiError(404, "not_found");
+
+  const stmt = db.prepare("DELETE FROM messages WHERE id = ?").bind(id);
+  const audit = cmsConditionalAuditStatement(db, {
+    actorUserId: session.user_id,
+    action: "message_deleted",
+    targetType: "message",
+    targetId: id,
+    metadata: { prev_status: prev.status },
+    conditionSql: "NOT EXISTS (SELECT 1 FROM messages WHERE id = ?)",
+    conditionBinds: [id],
+  });
+  const results = await commitWithAudit(db, stmt, audit);
+  if (!batchPairApplied(results)) {
+    const current = await db.prepare("SELECT id FROM messages WHERE id = ?").bind(id).first();
+    if (!current && results?.[1]?.meta?.changes === 1) return jsonResponse(200, { ok: true });
+    if (!current) throw new ApiError(409, "conflict");
+    throw new ApiError(409, "conflict");
+  }
   return jsonResponse(200, { ok: true });
 }
 
@@ -144,36 +184,48 @@ export async function handleExportMessages(request, env) {
   const rows = truncated ? fetched.slice(0, 10000) : fetched;
   const stamp = new Date(nowSeconds() * 1000).toISOString().slice(0, 10).replaceAll("-", "");
 
+  // Generate the full payload first; the audit row commits before any
+  // body is returned (fail-closed: audit failure discards the payload).
+  let payload;
+  let headers;
   if (format === "json") {
-    const payload = JSON.stringify(
+    payload = JSON.stringify(
       { exportedAt: new Date().toISOString(), exported: rows.length, truncated, messages: rows },
       null,
       2,
     );
-    return new Response(payload, {
-      status: 200,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "content-disposition": `attachment; filename="portfolio-messages-${stamp}.json"`,
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-        "referrer-policy": "no-referrer",
-      },
-    });
+    headers = {
+      "content-type": "application/json; charset=utf-8",
+      "content-disposition": `attachment; filename="portfolio-messages-${stamp}.json"`,
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+    };
+  } else {
+    const header = ["id", "created_at", "name", "email", "topic", "status", "message"].map(csvCell).join(",");
+    const lines = rows.map((row) =>
+      [row.id, row.created_at, row.name, row.email, row.topic, row.status, row.message].map(csvCell).join(","),
+    );
+    payload = [header, ...lines].join("\r\n") + "\r\n";
+    headers = {
+      "content-type": "text/csv; charset=utf-8",
+      "content-disposition": `attachment; filename="portfolio-messages-${stamp}.csv"`,
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+    };
+    if (truncated) headers["x-export-truncated"] = "true";
   }
 
-  const header = ["id", "created_at", "name", "email", "topic", "status", "message"].map(csvCell).join(",");
-  const lines = rows.map((row) =>
-    [row.id, row.created_at, row.name, row.email, row.topic, row.status, row.message].map(csvCell).join(","),
-  );
-  const csv = [header, ...lines].join("\r\n") + "\r\n";
-  const csvHeaders = {
-    "content-type": "text/csv; charset=utf-8",
-    "content-disposition": `attachment; filename="portfolio-messages-${stamp}.csv"`,
-    "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-    "referrer-policy": "no-referrer",
-  };
-  if (truncated) csvHeaders["x-export-truncated"] = "true";
-  return new Response(csv, { status: 200, headers: csvHeaders });
+  const audit = cmsAuditStatement(db, {
+    actorUserId: session.user_id,
+    action: "messages_exported",
+    targetType: "message",
+    targetId: null,
+    metadata: { format, count: rows.length, truncated },
+  });
+  const auditResults = await db.batch([audit]);
+  if (auditResults?.[0]?.meta?.changes !== 1) throw new Error("export audit insert failed");
+
+  return new Response(payload, { status: 200, headers });
 }

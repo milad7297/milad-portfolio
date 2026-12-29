@@ -1,17 +1,19 @@
-// Media library (Phase 2 reference resolution + Phase 4 R2 backend).
-// Phase 2 helpers resolve stored rows to the public shape {id,key,url,alt};
-// only active rows with well-formed server keys are exposed there.
-// Phase 4 adds: authenticated admin upload/list/inspect/metadata/
-// soft-delete/restore (full session + CSRF + same-origin + rate limits),
-// magic-byte-verified uploads to the private MEDIA R2 binding under
-// media/<uuid>.<ext> keys, fail-closed audit coupling with compensating
-// R2 deletes, and public byte delivery at /api/public/media/:token gated
-// on a currently-published reference with Cache-Control: no-store.
-// Permanent purge and media replace are intentionally absent in Phase 4.
+// Media library (Phase 2 reference resolution + Phase 4 R2 backend,
+// final-hardening revisions). Phase 2 helpers resolve stored rows to the
+// public shape {id,key,url,alt}; only active rows with well-formed server
+// keys are exposed there. The backend adds authenticated admin upload/
+// list/inspect/metadata/soft-delete/restore/purge/replace (full session +
+// CSRF + same-origin + rate limits; step-up for purge and for replace of
+// published-referenced media), magic-byte-verified uploads to the private
+// MEDIA R2 binding under media/<uuid>.<ext> keys, fail-closed audit
+// coupling with tightly scoped compensating R2 deletes, and public byte
+// delivery at /api/public/media/:token gated on a currently-published
+// reference with Cache-Control: no-store. Media objects are immutable:
+// purge/replace never rewrite an existing key's bytes.
 
 import { ApiError, assertSameOrigin, jsonResponse, readJsonBody } from "./http.js";
-import { requireFullSession } from "./auth.js";
-import { cmsAuditStatement, commitWithAudit } from "./cms-audit.js";
+import { consumeStepUp, requireFullSession } from "./auth.js";
+import { cmsAuditStatement, cmsConditionalAuditStatement, commitWithAudit } from "./cms-audit.js";
 import { consumeRateLimit, limitFromEnv } from "./ratelimit.js";
 import { escapeLike, nowSeconds, parsePositiveInt, truncateUtf8 } from "./util.js";
 
@@ -71,12 +73,20 @@ export async function fetchPublicMediaByIds(db, ids) {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 4: R2 storage backend + admin media APIs + public delivery.
-// Cross-system atomicity note: R2 cannot join a D1 batch. Upload writes the
-// object first, then commits row+audit in one batch; on batch failure the
-// object is deleted best-effort (compensation). A failed compensation can
-// leave an unreferenced orphan object — harmless (no DB row, no public
-// access, flagged by unused-media listing) but not automatically reaped.
+// Phase 4 backend + final hardening (F1/F2/F3/F5/F7):
+// - Statements are prepared BEFORE any R2 write, and compensating deletes
+//   run only when the D1 commit itself fails (F1). Once row+audit commit,
+//   a later read/serialization failure never deletes the object; the
+//   response is built from known inserted values instead.
+// - A compensation delete that itself fails can leave a DB-less orphan
+//   object. Such orphans grant no access (no DB row => no id to reference,
+//   no public delivery) and are not visible in DB-backed admin lists;
+//   reconciling them requires a bucket inventory comparison (operational
+//   procedure, no automatic reaping in v1).
+// - Conditional UPDATEs carry their state predicates in SQL and pair with
+//   conditional audit inserts, so a lost race changes neither data nor
+//   audit log (F2). Published-reference and alt-text guards are evaluated
+//   in the same statement (F2/F6).
 // ---------------------------------------------------------------------------
 
 const MAX_FILE_BYTES = 10485760; // 10 MiB authoritative post-parse cap
@@ -90,8 +100,15 @@ const MEDIA_BODY_MAX_BYTES = 16384;
 const MEDIA_TYPES = ["image/jpeg", "image/png", "image/webp"];
 const EXT_BY_TYPE = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
 const SINGLE_LINE_CONTROL_RE = /[\u0000-\u001F\u007F]/;
+const HSTS_VALUE = "max-age=31536000; includeSubDomains";
 const ADMIN_MEDIA_COLUMNS =
   "id, object_key, display_name, content_type, size_bytes, alt_text, caption, created_at, updated_at, deleted_at";
+// Published-reference guards for conditional updates (binds: project cover
+// id, gallery id / article due-now, article cover id — see call sites).
+const PROJECT_PUBLISHED_GUARD_SQL =
+  "NOT EXISTS (SELECT 1 FROM projects WHERE deleted_at IS NULL AND status = 'published' AND (cover_media_id = ? OR EXISTS (SELECT 1 FROM json_each(projects.gallery) je WHERE je.value = ?)))";
+const ARTICLE_PUBLISHED_GUARD_SQL =
+  "NOT EXISTS (SELECT 1 FROM articles WHERE deleted_at IS NULL AND status = 'published' AND published_at IS NOT NULL AND published_at <= ? AND cover_media_id = ?)";
 
 function requireDb(env) {
   if (!env?.DB) throw new ApiError(500, "config_error");
@@ -170,6 +187,11 @@ function isSlugStyleUniqueError(error, needle) {
   return message.includes("UNIQUE constraint failed") && message.includes(needle);
 }
 
+// True only when both statements of a mutation+audit batch applied one row.
+function batchPairApplied(results) {
+  return results?.[0]?.meta?.changes === 1 && results?.[1]?.meta?.changes === 1;
+}
+
 async function loadLiveRefs(db) {
   const projects = await db
     .prepare("SELECT cover_media_id, gallery, status FROM projects WHERE deleted_at IS NULL")
@@ -245,6 +267,8 @@ function mediaBodyResponse(bytes, contentType, cacheControl, etag, headOnly) {
     "x-content-type-options": "nosniff",
     "content-disposition": "inline",
     "content-length": String(bytes.byteLength),
+    "strict-transport-security": HSTS_VALUE,
+    "referrer-policy": "no-referrer",
   };
   if (etag) headers.etag = etag;
   return new Response(headOnly ? null : bytes, { status: 200, headers });
@@ -305,10 +329,12 @@ export async function handleListAdminMedia(request, env) {
   const pageSizeRaw = parsePositiveInt(url.searchParams.get("pageSize"), 25);
   if (page === null || pageSizeRaw === null || page > 1000) throw new ApiError(400, "invalid_pagination");
   const pageSize = Math.min(pageSizeRaw, 50);
+  const offset = (page - 1) * pageSize;
 
   const where = [];
   const binds = [];
-  if (url.searchParams.get("deleted") !== "1") where.push("deleted_at IS NULL");
+  const includeDeleted = url.searchParams.get("deleted") === "1";
+  if (!includeDeleted) where.push("deleted_at IS NULL");
   const typeParam = url.searchParams.get("type");
   if (typeParam !== null && typeParam !== "") {
     if (!MEDIA_TYPES.includes(typeParam)) throw new ApiError(400, "invalid_type");
@@ -322,20 +348,51 @@ export async function handleListAdminMedia(request, env) {
     binds.push(pattern, pattern);
   }
   const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
-  const { results } = await db
-    .prepare(`SELECT ${ADMIN_MEDIA_COLUMNS} FROM media ${whereSql} ORDER BY created_at DESC, id DESC`)
-    .bind(...binds)
-    .all();
-  const rows = results || [];
+  const orderSql = "ORDER BY created_at DESC, id DESC";
 
+  // Reference computation is bounded by live projects/articles (small at
+  // portfolio scale); media rows themselves are paginated in SQL (F7).
   const { publishedRefs, anyRefs } = computeReferencedBy(await loadLiveRefs(db), nowSeconds());
   const referencedByOf = (id) => (publishedRefs.has(id) ? "published" : anyRefs.has(id) ? "draft" : "none");
-  const filtered = url.searchParams.get("unused") === "1"
-    ? rows.filter((row) => referencedByOf(row.id) === "none")
-    : rows;
-  const offset = (page - 1) * pageSize;
-  const media = filtered.slice(offset, offset + pageSize).map((row) => mediaView(row, referencedByOf(row.id)));
-  return jsonResponse(200, { media, total: filtered.length, page, pageSize });
+
+  let rows;
+  let total;
+  if (url.searchParams.get("unused") === "1") {
+    // Unused = referenced by no live project/article. Resolve page ids
+    // first (ids only), then fetch just the page's full rows.
+    const { results: idResults } = await db
+      .prepare(`SELECT id FROM media ${whereSql} ${orderSql}`)
+      .bind(...binds)
+      .all();
+    const filteredIds = (idResults || []).map((r) => r.id).filter((id) => !anyRefs.has(id));
+    total = filteredIds.length;
+    const pageIds = filteredIds.slice(offset, offset + pageSize);
+    if (pageIds.length === 0) {
+      rows = [];
+    } else {
+      const placeholders = pageIds.map(() => "?").join(", ");
+      const { results } = await db
+        .prepare(`SELECT ${ADMIN_MEDIA_COLUMNS} FROM media WHERE id IN (${placeholders})${includeDeleted ? "" : " AND deleted_at IS NULL"}`)
+        .bind(...pageIds)
+        .all();
+      const byId = new Map((results || []).map((r) => [r.id, r]));
+      rows = pageIds.map((id) => byId.get(id)).filter(Boolean);
+    }
+  } else {
+    const totalRow = await db
+      .prepare(`SELECT COUNT(*) AS total FROM media ${whereSql}`)
+      .bind(...binds)
+      .first();
+    total = totalRow?.total ?? 0;
+    const { results } = await db
+      .prepare(`SELECT ${ADMIN_MEDIA_COLUMNS} FROM media ${whereSql} ${orderSql} LIMIT ? OFFSET ?`)
+      .bind(...binds, pageSize, offset)
+      .all();
+    rows = results || [];
+  }
+
+  const media = rows.map((row) => mediaView(row, referencedByOf(row.id)));
+  return jsonResponse(200, { media, total, page, pageSize });
 }
 
 export async function handleGetAdminMedia(request, env, params) {
@@ -362,11 +419,20 @@ export async function handleGetAdminMediaContent(request, env, params) {
 
 function parseMultipartGate(request) {
   const contentType = request.headers.get("content-type") || "";
-  const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
-  if (!/^multipart\/form-data\s*(;|$)/i.test(contentType) || !boundaryMatch) {
+  const segments = contentType.split(";");
+  if ((segments[0] || "").trim().toLowerCase() !== "multipart/form-data") {
     throw new ApiError(400, "invalid_multipart");
   }
-  const boundary = boundaryMatch[1] ?? boundaryMatch[2];
+  const boundaryParams = segments.slice(1).filter((seg) => /^\s*boundary\s*=/i.test(seg));
+  if (boundaryParams.length !== 1) throw new ApiError(400, "invalid_multipart");
+  let boundary = boundaryParams[0].slice(boundaryParams[0].indexOf("=") + 1).trim();
+  if (boundary.startsWith('"')) {
+    const quoted = boundary.match(/^"([^"]*)"$/);
+    if (!quoted) throw new ApiError(400, "invalid_multipart");
+    boundary = quoted[1];
+  } else if (boundary === "" || /[\s"]/.test(boundary)) {
+    throw new ApiError(400, "invalid_multipart");
+  }
   if (!boundary || boundary.length > 70) throw new ApiError(400, "invalid_multipart");
 
   const declaredRaw = request.headers.get("content-length");
@@ -377,9 +443,9 @@ function parseMultipartGate(request) {
   if (declared > MAX_TOTAL_BYTES) throw new ApiError(413, "payload_too_large");
 }
 
-export async function handleUploadMedia(request, env) {
-  const { db, session } = await requireMediaMutation(request, env, { upload: true });
-  const media = requireMediaBinding(env);
+// Shared upload validation for POST /media and POST /media/:id/replace.
+// No R2 write happens here; every check completes before returning bytes.
+async function parseValidatedUpload(request) {
   parseMultipartGate(request);
 
   let form;
@@ -420,16 +486,35 @@ export async function handleUploadMedia(request, env) {
   const declaredType = String(file.type || "").toLowerCase().split(";")[0].trim();
   if (!sniffedType || sniffedType !== declaredType) throw new ApiError(415, "unsupported_media_type");
 
-  const displayName = sanitizeDisplayName(file.name);
+  return { bytes, sniffedType, displayName: sanitizeDisplayName(file.name) };
+}
+
+async function deletePurgedObject(env, objectKey) {
+  try {
+    await requireMediaBinding(env).delete(objectKey);
+  } catch {
+    console.error("event=media_purge_object_delete_failed code=cleanup_failed");
+  }
+}
+
+async function compensatePut(media, objectKey) {
+  try {
+    await media.delete(objectKey);
+  } catch {
+    console.error("event=media_compensation_failed code=cleanup_failed");
+  }
+}
+
+export async function handleUploadMedia(request, env) {
+  const { db, session } = await requireMediaMutation(request, env, { upload: true });
+  const media = requireMediaBinding(env);
+  const { bytes, sniffedType, displayName } = await parseValidatedUpload(request);
   const now = nowSeconds();
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const objectKey = `media/${crypto.randomUUID()}.${EXT_BY_TYPE[sniffedType]}`;
-    try {
-      await media.put(objectKey, bytes, { httpMetadata: { contentType: sniffedType } });
-    } catch {
-      throw new ApiError(500, "storage_error");
-    }
+    // Prepare both statements BEFORE the R2 write (F1): preparation errors
+    // then cannot strand an object, and the post-put region is commit-only.
     const stmt = db
       .prepare(
         `INSERT INTO media (object_key, display_name, content_type, size_bytes, alt_text, caption, created_at, updated_at, deleted_at)
@@ -444,24 +529,139 @@ export async function handleUploadMedia(request, env) {
       targetIdFromLastInsert: true,
     });
     try {
-      const results = await commitWithAudit(db, stmt, audit);
-      const createdId = results?.[0]?.meta?.last_row_id;
-      const row = createdId
-        ? await getMediaRow(db, createdId)
-        : await db.prepare(`SELECT ${ADMIN_MEDIA_COLUMNS} FROM media WHERE object_key = ?`).bind(objectKey).first();
-      return jsonResponse(201, { media: mediaView(row, "none") });
+      await media.put(objectKey, bytes, { httpMetadata: { contentType: sniffedType } });
+    } catch {
+      throw new ApiError(500, "storage_error");
+    }
+    let results;
+    try {
+      results = await commitWithAudit(db, stmt, audit);
     } catch (error) {
-      // Compensate: never leave a DB-less object behind a failed batch.
-      try {
-        await media.delete(objectKey);
-      } catch {
-        console.error("event=media_compensation_failed code=cleanup_failed");
-      }
+      // Compensation is scoped strictly to commit failure (F1).
+      await compensatePut(media, objectKey);
       if (attempt === 0 && isSlugStyleUniqueError(error, "object_key")) continue;
       throw error;
     }
+    // Commit succeeded: never delete the object from here on. Build the
+    // response from known inserted values, with a best-effort refetch.
+    const createdId = results?.[0]?.meta?.last_row_id;
+    let row = null;
+    try {
+      row = createdId
+        ? await getMediaRow(db, createdId)
+        : await db.prepare(`SELECT ${ADMIN_MEDIA_COLUMNS} FROM media WHERE object_key = ?`).bind(objectKey).first();
+    } catch {
+      row = null;
+    }
+    if (!row) {
+      row = {
+        id: createdId ?? null,
+        object_key: objectKey,
+        display_name: displayName,
+        content_type: sniffedType,
+        size_bytes: bytes.byteLength,
+        alt_text: "",
+        caption: "",
+        created_at: now,
+        updated_at: now,
+        deleted_at: null,
+      };
+    }
+    return jsonResponse(201, { media: mediaView(row, "none") });
   }
   throw new ApiError(500, "storage_error");
+}
+
+export async function handleReplaceAdminMedia(request, env, params) {
+  const { db, session } = await requireMediaMutation(request, env, { upload: true });
+  const media = requireMediaBinding(env);
+  const oldId = mediaId(params);
+  const oldRow = await getMediaRow(db, oldId);
+  if (!oldRow || (oldRow.deleted_at !== null && oldRow.deleted_at !== undefined)) {
+    throw new ApiError(404, "not_found");
+  }
+  const now = nowSeconds();
+  const refsBefore = computeReferencedBy(await loadLiveRefs(db), now);
+  const oldReferencedBy = refsBefore.publishedRefs.has(oldId)
+    ? "published"
+    : refsBefore.anyRefs.has(oldId) ? "draft" : "none";
+  // Step-up is required only when published references would be repointed.
+  if (refsBefore.publishedRefs.has(oldId)) {
+    await consumeStepUp(db, session);
+  }
+  const { bytes, sniffedType, displayName } = await parseValidatedUpload(request);
+
+  const objectKey = `media/${crypto.randomUUID()}.${EXT_BY_TYPE[sniffedType]}`;
+  // Prepare the whole batch before the R2 write. Repointing uses
+  // last_insert_rowid() (the new media row inserted first in the batch);
+  // updates do not change it, and the audit row reads it last. The new
+  // row inherits the old alt text/caption so published references keep
+  // their accessibility text across the replacement.
+  const insertStmt = db
+    .prepare(
+      `INSERT INTO media (object_key, display_name, content_type, size_bytes, alt_text, caption, created_at, updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+    )
+    .bind(objectKey, displayName, sniffedType, bytes.byteLength, oldRow.alt_text ?? "", oldRow.caption ?? "", now, now);
+  const repointProjectCover = db
+    .prepare("UPDATE projects SET cover_media_id = last_insert_rowid(), updated_at = ? WHERE cover_media_id = ? AND deleted_at IS NULL")
+    .bind(now, oldId);
+  const repointProjectGallery = db
+    .prepare(
+      `UPDATE projects
+       SET gallery = (SELECT json_group_array(CASE WHEN je.value = ? THEN last_insert_rowid() ELSE je.value END) FROM json_each(projects.gallery) je),
+           updated_at = ?
+       WHERE deleted_at IS NULL
+         AND EXISTS (SELECT 1 FROM json_each(projects.gallery) je2 WHERE je2.value = ?)`,
+    )
+    .bind(oldId, now, oldId);
+  const repointArticleCover = db
+    .prepare("UPDATE articles SET cover_media_id = last_insert_rowid(), updated_at = ? WHERE cover_media_id = ? AND deleted_at IS NULL")
+    .bind(now, oldId);
+  const softDeleteOld = db
+    .prepare("UPDATE media SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL")
+    .bind(now, now, oldId);
+  const auditReplace = db
+    .prepare(
+      `INSERT INTO cms_audit_log (actor_user_id, action, target_type, target_id, metadata, created_at)
+       VALUES (?, 'media_replaced', 'media', last_insert_rowid(), '{"old_id":' || ? || ',"new_id":' || last_insert_rowid() || '}', ?)`,
+    )
+    .bind(session.user_id, oldId, now);
+
+  try {
+    await media.put(objectKey, bytes, { httpMetadata: { contentType: sniffedType } });
+  } catch {
+    throw new ApiError(500, "storage_error");
+  }
+  let results;
+  try {
+    results = await db.batch([insertStmt, repointProjectCover, repointProjectGallery, repointArticleCover, softDeleteOld, auditReplace]);
+  } catch (error) {
+    await compensatePut(media, objectKey);
+    throw error;
+  }
+  const createdId = results?.[0]?.meta?.last_row_id;
+  let row = null;
+  try {
+    row = createdId ? await getMediaRow(db, createdId) : null;
+  } catch {
+    row = null;
+  }
+  if (!row) {
+    row = {
+      id: createdId ?? null,
+      object_key: objectKey,
+      display_name: displayName,
+      content_type: sniffedType,
+      size_bytes: bytes.byteLength,
+      alt_text: oldRow.alt_text ?? "",
+      caption: oldRow.caption ?? "",
+      created_at: now,
+      updated_at: now,
+      deleted_at: null,
+    };
+  }
+  return jsonResponse(201, { media: mediaView(row, oldReferencedBy), replaced_media_id: oldId });
 }
 
 const MEDIA_PATCH_ORDER = ["alt_text", "caption", "display_name"];
@@ -473,7 +673,9 @@ export async function handlePatchAdminMedia(request, env, params) {
   const row = await getMediaRow(db, id);
   if (!row || (row.deleted_at !== null && row.deleted_at !== undefined)) throw new ApiError(404, "not_found");
 
-  const fields = {};
+  // Null-prototype collector so "__proto__" is recorded as an ordinary own
+  // (unknown) field instead of hitting the prototype setter (F3).
+  const fields = Object.create(null);
   for (const key of Object.keys(body)) {
     if (!MEDIA_PATCH_ORDER.includes(key)) fields[key] = "unknown_field";
   }
@@ -494,21 +696,58 @@ export async function handlePatchAdminMedia(request, env, params) {
     display_name: provided.includes("display_name") ? values.display_name : row.display_name,
   };
   const now = nowSeconds();
-  await commitWithAudit(
-    db,
-    db.prepare("UPDATE media SET alt_text = ?, caption = ?, display_name = ?, updated_at = ? WHERE id = ?")
-      .bind(merged.alt_text, merged.caption, merged.display_name, now, id),
-    cmsAuditStatement(db, {
-      actorUserId: session.user_id,
-      action: "media_metadata_updated",
-      targetType: "media",
-      targetId: id,
-      metadata: { fields: provided },
-    }),
-  );
-  const { publishedRefs, anyRefs } = computeReferencedBy(await loadLiveRefs(db), nowSeconds());
-  const referencedBy = publishedRefs.has(id) ? "published" : anyRefs.has(id) ? "draft" : "none";
-  return jsonResponse(200, { media: mediaView(await getMediaRow(db, id), referencedBy) });
+  const refsBefore = computeReferencedBy(await loadLiveRefs(db), now);
+  // F6: published-referenced media must not lose its alt text. The SQL
+  // guard below re-checks atomically at update time; this pre-check gives
+  // the deterministic error without touching the row.
+  if (provided.includes("alt_text") && merged.alt_text === "" && refsBefore.publishedRefs.has(id)) {
+    throw new ApiError(400, "media_alt_required");
+  }
+
+  const stmt = db
+    .prepare(
+      `UPDATE media SET alt_text = ?, caption = ?, display_name = ?, updated_at = ?
+       WHERE id = ? AND deleted_at IS NULL AND updated_at = ?
+         AND (? <> '' OR (${PROJECT_PUBLISHED_GUARD_SQL} AND ${ARTICLE_PUBLISHED_GUARD_SQL}))`,
+    )
+    .bind(
+      merged.alt_text, merged.caption, merged.display_name, now,
+      id, row.updated_at,
+      merged.alt_text, id, id, now, id,
+    );
+  const audit = cmsConditionalAuditStatement(db, {
+    actorUserId: session.user_id,
+    action: "media_metadata_updated",
+    targetType: "media",
+    targetId: id,
+    metadata: { fields: provided },
+    conditionSql:
+      "EXISTS (SELECT 1 FROM media WHERE id = ? AND updated_at = ? AND alt_text = ? AND caption = ? AND display_name = ? AND deleted_at IS NULL)",
+    conditionBinds: [id, now, merged.alt_text, merged.caption, merged.display_name],
+  });
+  const results = await commitWithAudit(db, stmt, audit);
+  if (!batchPairApplied(results)) {
+    const current = await getMediaRow(db, id);
+    if (!current || (current.deleted_at !== null && current.deleted_at !== undefined)) {
+      throw new ApiError(404, "not_found");
+    }
+    if (provided.includes("alt_text") && merged.alt_text === "") {
+      const refsNow = computeReferencedBy(await loadLiveRefs(db), nowSeconds());
+      if (refsNow.publishedRefs.has(id)) throw new ApiError(400, "media_alt_required");
+    }
+    throw new ApiError(409, "conflict");
+  }
+  const referencedBy = refsBefore.publishedRefs.has(id) ? "published" : refsBefore.anyRefs.has(id) ? "draft" : "none";
+  let viewRow = null;
+  try {
+    viewRow = await getMediaRow(db, id);
+  } catch {
+    viewRow = null;
+  }
+  if (!viewRow) {
+    viewRow = { ...row, ...merged, updated_at: now };
+  }
+  return jsonResponse(200, { media: mediaView(viewRow, referencedBy) });
 }
 
 export async function handleSoftDeleteAdminMedia(request, env, params) {
@@ -517,24 +756,41 @@ export async function handleSoftDeleteAdminMedia(request, env, params) {
   const row = await getMediaRow(db, id);
   if (!row || (row.deleted_at !== null && row.deleted_at !== undefined)) throw new ApiError(404, "not_found");
 
-  const { publishedRefs } = computeReferencedBy(await loadLiveRefs(db), nowSeconds());
-  const publishedCount = publishedRefs.get(id) || 0;
+  const now = nowSeconds();
+  const refsBefore = computeReferencedBy(await loadLiveRefs(db), now);
+  const publishedCount = refsBefore.publishedRefs.get(id) || 0;
   if (publishedCount > 0) {
     throw new ApiError(409, "media_in_use_published", { published_refs: publishedCount });
   }
 
-  const now = nowSeconds();
-  await commitWithAudit(
-    db,
-    db.prepare("UPDATE media SET deleted_at = ?, updated_at = ? WHERE id = ?").bind(now, now, id),
-    cmsAuditStatement(db, {
-      actorUserId: session.user_id,
-      action: "media_soft_deleted",
-      targetType: "media",
-      targetId: id,
-      metadata: {},
-    }),
-  );
+  // The published-reference guard lives inside the UPDATE itself (F2), so
+  // a concurrent publish cannot slip between check and write unnoticed.
+  const stmt = db
+    .prepare(
+      `UPDATE media SET deleted_at = ?, updated_at = ?
+       WHERE id = ? AND deleted_at IS NULL AND ${PROJECT_PUBLISHED_GUARD_SQL} AND ${ARTICLE_PUBLISHED_GUARD_SQL}`,
+    )
+    .bind(now, now, id, id, id, now, id);
+  const audit = cmsConditionalAuditStatement(db, {
+    actorUserId: session.user_id,
+    action: "media_soft_deleted",
+    targetType: "media",
+    targetId: id,
+    metadata: {},
+    conditionSql: "EXISTS (SELECT 1 FROM media WHERE id = ? AND deleted_at = ?)",
+    conditionBinds: [id, now],
+  });
+  const results = await commitWithAudit(db, stmt, audit);
+  if (!batchPairApplied(results)) {
+    const current = await getMediaRow(db, id);
+    if (!current || (current.deleted_at !== null && current.deleted_at !== undefined)) {
+      throw new ApiError(404, "not_found");
+    }
+    const refsNow = computeReferencedBy(await loadLiveRefs(db), nowSeconds());
+    const countNow = refsNow.publishedRefs.get(id) || 0;
+    if (countNow > 0) throw new ApiError(409, "media_in_use_published", { published_refs: countNow });
+    throw new ApiError(409, "conflict");
+  }
   return jsonResponse(200, { ok: true });
 }
 
@@ -548,18 +804,98 @@ export async function handleRestoreAdminMedia(request, env, params) {
   if (now - row.deleted_at >= SOFT_DELETE_GRACE_SECONDS) {
     throw new ApiError(409, "restore_window_expired");
   }
-  await commitWithAudit(
-    db,
-    db.prepare("UPDATE media SET deleted_at = NULL, updated_at = ? WHERE id = ?").bind(now, id),
-    cmsAuditStatement(db, {
-      actorUserId: session.user_id,
-      action: "media_restored",
-      targetType: "media",
-      targetId: id,
-      metadata: {},
-    }),
-  );
-  const { publishedRefs, anyRefs } = computeReferencedBy(await loadLiveRefs(db), nowSeconds());
-  const referencedBy = publishedRefs.has(id) ? "published" : anyRefs.has(id) ? "draft" : "none";
-  return jsonResponse(200, { media: mediaView(await getMediaRow(db, id), referencedBy) });
+  const stmt = db
+    .prepare(
+      `UPDATE media SET deleted_at = NULL, updated_at = ?
+       WHERE id = ? AND deleted_at IS NOT NULL AND deleted_at > ?`,
+    )
+    .bind(now, id, now - SOFT_DELETE_GRACE_SECONDS);
+  const audit = cmsConditionalAuditStatement(db, {
+    actorUserId: session.user_id,
+    action: "media_restored",
+    targetType: "media",
+    targetId: id,
+    metadata: {},
+    conditionSql: "EXISTS (SELECT 1 FROM media WHERE id = ? AND deleted_at IS NULL AND updated_at = ?)",
+    conditionBinds: [id, now],
+  });
+  const results = await commitWithAudit(db, stmt, audit);
+  if (!batchPairApplied(results)) {
+    const current = await getMediaRow(db, id);
+    if (!current) throw new ApiError(404, "not_found");
+    if (current.deleted_at === null || current.deleted_at === undefined) throw new ApiError(409, "not_deleted");
+    if (nowSeconds() - current.deleted_at >= SOFT_DELETE_GRACE_SECONDS) {
+      throw new ApiError(409, "restore_window_expired");
+    }
+    throw new ApiError(409, "conflict");
+  }
+  let viewRow = null;
+  try {
+    viewRow = await getMediaRow(db, id);
+  } catch {
+    viewRow = null;
+  }
+  if (!viewRow) {
+    viewRow = { ...row, deleted_at: null, updated_at: now };
+  }
+  let referencedBy = "none";
+  try {
+    const refsNow = computeReferencedBy(await loadLiveRefs(db), nowSeconds());
+    referencedBy = refsNow.publishedRefs.has(id) ? "published" : refsNow.anyRefs.has(id) ? "draft" : "none";
+  } catch {
+    referencedBy = "none";
+  }
+  return jsonResponse(200, { media: mediaView(viewRow, referencedBy) });
+}
+
+export async function handlePurgeAdminMedia(request, env, params) {
+  const { db, session } = await requireMediaMutation(request, env);
+  const id = mediaId(params);
+  const row = await getMediaRow(db, id);
+  if (!row) throw new ApiError(404, "not_found");
+  if (row.deleted_at === null || row.deleted_at === undefined) throw new ApiError(409, "not_soft_deleted");
+  const now = nowSeconds();
+  if (now - row.deleted_at < SOFT_DELETE_GRACE_SECONDS) {
+    throw new ApiError(409, "purge_not_eligible");
+  }
+  const refsBefore = computeReferencedBy(await loadLiveRefs(db), now);
+  if (refsBefore.anyRefs.has(id)) {
+    throw new ApiError(409, "media_in_use", { references: refsBefore.anyRefs.get(id) });
+  }
+  await consumeStepUp(db, session);
+
+  // DB batch first: if the conditional delete/audit does not apply (race),
+  // the row and its object both survive untouched. Only after the row is
+  // gone is the object deleted, best-effort: a failed delete leaves an
+  // unreachable orphan (no row => no id/public path to it), which bucket
+  // inventory reconciliation cleans up. The reverse order would strand a
+  // live row pointing at a deleted object on any lost race.
+  const stmt = db
+    .prepare("DELETE FROM media WHERE id = ? AND deleted_at IS NOT NULL AND deleted_at <= ?")
+    .bind(id, now - SOFT_DELETE_GRACE_SECONDS);
+  const audit = cmsConditionalAuditStatement(db, {
+    actorUserId: session.user_id,
+    action: "media_purged",
+    targetType: "media",
+    targetId: id,
+    metadata: {},
+    conditionSql: "NOT EXISTS (SELECT 1 FROM media WHERE id = ?)",
+    conditionBinds: [id],
+  });
+  const results = await commitWithAudit(db, stmt, audit);
+  if (!batchPairApplied(results)) {
+    const current = await getMediaRow(db, id);
+    if (!current && results?.[1]?.meta?.changes === 1) {
+      await deletePurgedObject(env, row.object_key);
+      return jsonResponse(200, { ok: true });
+    }
+    if (!current) throw new ApiError(409, "conflict");
+    if (current.deleted_at === null || current.deleted_at === undefined) throw new ApiError(409, "not_soft_deleted");
+    if (nowSeconds() - current.deleted_at < SOFT_DELETE_GRACE_SECONDS) throw new ApiError(409, "purge_not_eligible");
+    const refsNow = computeReferencedBy(await loadLiveRefs(db), nowSeconds());
+    if (refsNow.anyRefs.has(id)) throw new ApiError(409, "media_in_use", { references: refsNow.anyRefs.get(id) });
+    throw new ApiError(409, "conflict");
+  }
+  await deletePurgedObject(env, row.object_key);
+  return jsonResponse(200, { ok: true });
 }
