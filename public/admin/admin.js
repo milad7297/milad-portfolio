@@ -194,6 +194,7 @@ async function enterDashboard(authResponse) {
   showSection("dashboard");
   await loadMessages(true);
   await loadCredentials();
+  await loadCmsPanels();
 }
 
 function resetToLogin(message) {
@@ -351,6 +352,835 @@ async function downloadExport(format) {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+
+// ---------- CMS panels (Projects / Articles / Media / Site Content / Audit) ----------
+// Same conventions as the rest of this file: textContent/createElement only,
+// tokens in memory only, destructive actions confirm first, server errors
+// shown verbatim where they help the operator (field codes, step-up).
+// Destructive step-up operations retry once after ensureStepUp().
+
+const cmsState = {
+  projects: { page: 1, pageSize: 25, total: 0, editingId: null },
+  articles: { page: 1, pageSize: 25, total: 0, editingId: null },
+  media: { page: 1, pageSize: 25, total: 0, selectedId: null },
+  audit: { page: 1, pageSize: 25, total: 0 },
+};
+
+function cmsMutate(path, method, body = {}) {
+  return api(path, { method, body, headers: authHeaders() });
+}
+
+async function withStepUpRetry(operation) {
+  try {
+    return await operation();
+  } catch (error) {
+    if (error?.status === 403 && error?.payload?.error === "step_up_required") {
+      await ensureStepUp();
+      return operation();
+    }
+    throw error;
+  }
+}
+
+function cmsErrorText(error, fallback) {
+  const code = error?.payload?.error;
+  const fields = error?.payload?.fields;
+  if (fields && typeof fields === "object") {
+    const parts = Object.entries(fields).map(([key, value]) => `${key}: ${value}`);
+    if (parts.length > 0) return `Please fix ${parts.join(", ")}.`;
+  }
+  if (code === "media_alt_required") return "This media is used by published content and needs alt text. Add alt text before clearing it.";
+  if (code === "media_in_use_published") return "This media is used by published content and cannot be deleted yet.";
+  if (code === "media_in_use") return "This media is still referenced. Remove those references before purging it.";
+  if (code === "purge_not_eligible") return "Media can only be purged 30 days after soft-deletion.";
+  if (code === "restore_window_expired") return "The 30-day restore window has expired; only a purge remains possible.";
+  if (code === "slug_taken") return "That slug is already in use (including by deleted items). Choose another slug.";
+  if (code === "not_soft_deleted") return "This item must be soft-deleted before it can be purged.";
+  if (code === "not_deleted") return "This item is not deleted.";
+  if (code === "conflict") return "Someone changed this item at the same time. It was reloaded — review and try again.";
+  return friendlyError(error, fallback);
+}
+
+function cmsShowError(elementId, error, fallback) {
+  setError($(elementId), error ? cmsErrorText(error, fallback) : null);
+}
+
+function cmsShowOk(elementId, message) {
+  const el = $(elementId);
+  if (!el) return;
+  el.textContent = message || "";
+  el.hidden = !message;
+}
+
+function setBusy(button, busy) {
+  if (!button) return;
+  button.disabled = busy;
+}
+
+function parseListText(text) {
+  return String(text || "").split(",").map((part) => part.trim()).filter((part) => part !== "");
+}
+
+function parseIdListText(text) {
+  const ids = [];
+  for (const part of parseListText(text)) {
+    const n = Number(part);
+    if (Number.isSafeInteger(n) && n > 0 && !ids.includes(n)) ids.push(n);
+  }
+  return ids;
+}
+
+function linksToText(links) {
+  return (links || []).map((link) => `${link.label} | ${link.url}`).join("\n");
+}
+
+function textToLinks(text) {
+  const links = [];
+  for (const line of String(text || "").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const splitAt = trimmed.indexOf("|");
+    if (splitAt === -1) continue;
+    const label = trimmed.slice(0, splitAt).trim();
+    const url = trimmed.slice(splitAt + 1).trim();
+    if (label && url) links.push({ label, url });
+  }
+  return links;
+}
+
+function isoToLocalInput(iso) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function localInputToIso(value) {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function loadCmsPanels() {
+  await Promise.allSettled([
+    loadProjects(true),
+    loadArticles(true),
+    loadMedia(true),
+    loadSiteContent(),
+    loadAudit(true),
+  ]);
+}
+
+// ------------------------------ projects ------------------------------
+async function loadProjects(resetPage = false) {
+  const st = cmsState.projects;
+  if (resetPage) st.page = 1;
+  const params = new URLSearchParams();
+  const status = $("projStatusFilter").value;
+  const q = $("projSearch").value.trim();
+  if (status) params.set("status", status);
+  if (q) params.set("q", q);
+  if ($("projShowDeleted").checked) params.set("deleted", "1");
+  params.set("page", String(st.page));
+  params.set("pageSize", String(st.pageSize));
+  const data = await api(`/api/admin/projects?${params.toString()}`);
+  st.total = data.total || 0;
+  const list = $("projectsList");
+  list.replaceChildren();
+  if (!data.projects || data.projects.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "No projects found.";
+    list.append(empty);
+  } else {
+    for (const project of data.projects) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "msg-item";
+      const title = document.createElement("span");
+      title.className = "msg-title";
+      title.textContent = `${project.title} · ${project.slug}`;
+      const meta = document.createElement("span");
+      meta.className = "msg-meta";
+      meta.textContent = `${project.status}${project.deleted_at ? " · deleted" : ""} · updated ${formatDate(project.updated_at)}`;
+      item.append(title, meta);
+      item.addEventListener("click", () => {
+        openProjectEditor(project.id).catch((e) => cmsShowError("projError", e, "Could not load the project."));
+      });
+      list.append(item);
+    }
+  }
+  $("projPageInfo").textContent = `Page ${st.page} — ${st.total} project${st.total === 1 ? "" : "s"}`;
+  $("projPrevBtn").disabled = st.page <= 1;
+  $("projNextBtn").disabled = st.page * st.pageSize >= st.total;
+}
+
+function fillProjectForm(project) {
+  $("pSlug").value = project?.slug || "";
+  $("pTitle").value = project?.title || "";
+  $("pSummary").value = project?.summary || "";
+  $("pDescription").value = project?.description || "";
+  $("pTechnologies").value = (project?.technologies || []).join(", ");
+  $("pCategory").value = project?.category || "";
+  $("pLinks").value = linksToText(project?.links || []);
+  $("pCoverId").value = project?.cover_media_id ?? "";
+  $("pGalleryIds").value = (project?.gallery_ids || []).join(", ");
+  $("pSortOrder").value = project?.sort_order ?? 0;
+}
+
+function readProjectForm() {
+  const coverRaw = $("pCoverId").value.trim();
+  const sortRaw = $("pSortOrder").value.trim();
+  return {
+    slug: $("pSlug").value.trim(),
+    title: $("pTitle").value.trim(),
+    summary: $("pSummary").value.trim(),
+    description: $("pDescription").value,
+    technologies: parseListText($("pTechnologies").value),
+    category: $("pCategory").value.trim(),
+    links: textToLinks($("pLinks").value),
+    cover_media_id: coverRaw === "" ? null : Number(coverRaw),
+    gallery: parseIdListText($("pGalleryIds").value),
+    sort_order: sortRaw === "" ? 0 : Number(sortRaw),
+  };
+}
+
+function refreshProjectButtons(project) {
+  const isNew = !project;
+  const deleted = Boolean(project?.deleted_at);
+  $("saveProjectBtn").textContent = isNew ? "Create project" : "Save changes";
+  $("saveProjectBtn").hidden = deleted;
+  $("publishProjectBtn").hidden = isNew || deleted || project.status === "published";
+  $("unpublishProjectBtn").hidden = isNew || deleted || project.status !== "published";
+  $("archiveProjectBtn").hidden = isNew || deleted || project.status === "archived";
+  $("restoreProjectBtn").hidden = isNew || !deleted;
+  $("deleteProjectBtn").hidden = isNew || deleted;
+  $("purgeProjectBtn").hidden = isNew || !deleted;
+  $("projectMeta").textContent = project
+    ? `Status: ${project.status}${project.deleted_at ? " (deleted)" : ""} · Updated ${formatDate(project.updated_at)}`
+    : "New projects are always created as drafts. Publishing is a separate step.";
+}
+
+async function openProjectEditor(id) {
+  setError($("projError"), null);
+  cmsState.projects.editingId = id;
+  let project = null;
+  if (id) {
+    const data = await api(`/api/admin/projects/${id}`);
+    project = data.project;
+  }
+  fillProjectForm(project);
+  refreshProjectButtons(project);
+  $("projectEditorTitle").textContent = project ? `Edit project — ${project.slug}` : "New project";
+  setError($("projectFormError"), null);
+  $("projectEditor").hidden = false;
+  $("projectEditor").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function saveProject() {
+  const id = cmsState.projects.editingId;
+  setError($("projectFormError"), null);
+  cmsShowOk("projOk", "");
+  const body = readProjectForm();
+  try {
+    if (id) {
+      await cmsMutate(`/api/admin/projects/${id}`, "PATCH", body);
+      cmsShowOk("projOk", "Project saved.");
+    } else {
+      const data = await cmsMutate("/api/admin/projects", "POST", body);
+      cmsState.projects.editingId = data.project.id;
+      cmsShowOk("projOk", "Project created as a draft.");
+    }
+    await loadProjects();
+    await openProjectEditor(cmsState.projects.editingId);
+  } catch (error) {
+    cmsShowError("projectFormError", error, "Could not save the project.");
+  }
+}
+
+async function projectTransition(action) {
+  const id = cmsState.projects.editingId;
+  if (!id) return;
+  setError($("projectFormError"), null);
+  cmsShowOk("projOk", "");
+  try {
+    if (action === "delete") {
+      if (!window.confirm("Soft-delete this project? It can be restored later.")) return;
+      await cmsMutate(`/api/admin/projects/${id}`, "DELETE", {});
+    } else if (action === "purge") {
+      if (!window.confirm("Permanently purge this project? This cannot be undone. Media files are not deleted.")) return;
+      await withStepUpRetry(() => cmsMutate(`/api/admin/projects/${id}/purge`, "POST", {}));
+      cmsState.projects.editingId = null;
+      $("projectEditor").hidden = true;
+      cmsShowOk("projOk", "Project purged permanently.");
+    } else {
+      await cmsMutate(`/api/admin/projects/${id}/${action}`, "POST", {});
+    }
+    await loadProjects();
+    if (cmsState.projects.editingId) await openProjectEditor(cmsState.projects.editingId);
+  } catch (error) {
+    cmsShowError("projectFormError", error, "Action failed.");
+  }
+}
+
+// ------------------------------ articles ------------------------------
+async function loadArticles(resetPage = false) {
+  const st = cmsState.articles;
+  if (resetPage) st.page = 1;
+  const params = new URLSearchParams();
+  const status = $("artStatusFilter").value;
+  const q = $("artSearch").value.trim();
+  if (status) params.set("status", status);
+  if (q) params.set("q", q);
+  if ($("artShowDeleted").checked) params.set("deleted", "1");
+  params.set("page", String(st.page));
+  params.set("pageSize", String(st.pageSize));
+  const data = await api(`/api/admin/articles?${params.toString()}`);
+  st.total = data.total || 0;
+  const list = $("articlesList");
+  list.replaceChildren();
+  if (!data.articles || data.articles.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "No articles found.";
+    list.append(empty);
+  } else {
+    for (const article of data.articles) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "msg-item";
+      const title = document.createElement("span");
+      title.className = "msg-title";
+      title.textContent = `${article.title} · ${article.slug}`;
+      const meta = document.createElement("span");
+      meta.className = "msg-meta";
+      const when = article.published_at ? ` · ${formatDate(article.published_at)}` : "";
+      meta.textContent = `${article.status}${article.deleted_at ? " · deleted" : ""}${when} · updated ${formatDate(article.updated_at)}`;
+      item.append(title, meta);
+      item.addEventListener("click", () => {
+        openArticleEditor(article.id).catch((e) => cmsShowError("artError", e, "Could not load the article."));
+      });
+      list.append(item);
+    }
+  }
+  $("artPageInfo").textContent = `Page ${st.page} — ${st.total} article${st.total === 1 ? "" : "s"}`;
+  $("artPrevBtn").disabled = st.page <= 1;
+  $("artNextBtn").disabled = st.page * st.pageSize >= st.total;
+}
+
+function fillArticleForm(article) {
+  $("aSlug").value = article?.slug || "";
+  $("aTitle").value = article?.title || "";
+  $("aExcerpt").value = article?.excerpt || "";
+  $("aBody").value = article?.body || "";
+  $("aCategories").value = (article?.categories || []).join(", ");
+  $("aCoverId").value = article?.cover_media_id ?? "";
+  $("aPublishedAt").value = isoToLocalInput(article?.published_at);
+  $("aSeoTitle").value = article?.seo_title || "";
+  $("aSeoDescription").value = article?.seo_description || "";
+}
+
+function readArticleForm() {
+  const coverRaw = $("aCoverId").value.trim();
+  const body = {
+    slug: $("aSlug").value.trim(),
+    title: $("aTitle").value.trim(),
+    excerpt: $("aExcerpt").value,
+    body: $("aBody").value,
+    categories: parseListText($("aCategories").value),
+    cover_media_id: coverRaw === "" ? null : Number(coverRaw),
+    seo_title: $("aSeoTitle").value.trim(),
+    seo_description: $("aSeoDescription").value,
+  };
+  const publishedAt = $("aPublishedAt").value;
+  body.published_at = publishedAt ? localInputToIso(publishedAt) : null;
+  return body;
+}
+
+function refreshArticleButtons(article) {
+  const isNew = !article;
+  const deleted = Boolean(article?.deleted_at);
+  $("saveArticleBtn").textContent = isNew ? "Create article" : "Save changes";
+  $("saveArticleBtn").hidden = deleted;
+  $("aPublishedAt").disabled = deleted || (!isNew && article.status !== "draft");
+  $("publishArticleBtn").hidden = isNew || deleted || article.status === "published";
+  $("unpublishArticleBtn").hidden = isNew || deleted || article.status !== "published";
+  $("archiveArticleBtn").hidden = isNew || deleted || article.status === "archived";
+  $("previewArticleBtn").hidden = isNew || deleted;
+  $("restoreArticleBtn").hidden = isNew || !deleted;
+  $("deleteArticleBtn").hidden = isNew || deleted;
+  $("purgeArticleBtn").hidden = isNew || !deleted;
+  $("articleMeta").textContent = article
+    ? `Status: ${article.status}${article.deleted_at ? " (deleted)" : ""} · Updated ${formatDate(article.updated_at)}${article.status !== "draft" && !isNew ? " · Publication date is locked outside Draft." : ""}`
+    : "New articles are always created as drafts. Publishing is a separate step.";
+}
+
+async function openArticleEditor(id) {
+  setError($("artError"), null);
+  cmsState.articles.editingId = id;
+  let article = null;
+  if (id) {
+    const data = await api(`/api/admin/articles/${id}`);
+    article = data.article;
+  }
+  fillArticleForm(article);
+  refreshArticleButtons(article);
+  $("articleEditorTitle").textContent = article ? `Edit article — ${article.slug}` : "New article";
+  setError($("articleFormError"), null);
+  $("articlePreview").hidden = true;
+  $("articleEditor").hidden = false;
+  $("articleEditor").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function saveArticle() {
+  const id = cmsState.articles.editingId;
+  setError($("articleFormError"), null);
+  cmsShowOk("artOk", "");
+  const body = readArticleForm();
+  if (id && $("aPublishedAt").disabled) delete body.published_at;
+  try {
+    if (id) {
+      await cmsMutate(`/api/admin/articles/${id}`, "PATCH", body);
+      cmsShowOk("artOk", "Article saved.");
+    } else {
+      const data = await cmsMutate("/api/admin/articles", "POST", body);
+      cmsState.articles.editingId = data.article.id;
+      cmsShowOk("artOk", "Article created as a draft.");
+    }
+    await loadArticles();
+    await openArticleEditor(cmsState.articles.editingId);
+  } catch (error) {
+    cmsShowError("articleFormError", error, "Could not save the article.");
+  }
+}
+
+async function previewArticle() {
+  const id = cmsState.articles.editingId;
+  if (!id) return;
+  setError($("articleFormError"), null);
+  try {
+    const data = await cmsMutate(`/api/admin/articles/${id}/preview`, "POST", {});
+    const box = $("articlePreviewBody");
+    box.replaceChildren();
+    const lines = [
+      `Title: ${data.title || ""}`,
+      `Slug: ${data.slug || ""}`,
+      `Excerpt: ${data.excerpt || ""}`,
+      "",
+      data.body || "",
+    ];
+    if (data.cover) lines.push("", `Cover alt text: ${data.cover.alt || ""}`);
+    box.textContent = lines.join("\n");
+    $("articlePreview").hidden = false;
+  } catch (error) {
+    cmsShowError("articleFormError", error, "Preview failed.");
+  }
+}
+
+async function articleTransition(action) {
+  const id = cmsState.articles.editingId;
+  if (!id) return;
+  setError($("articleFormError"), null);
+  cmsShowOk("artOk", "");
+  try {
+    if (action === "delete") {
+      if (!window.confirm("Soft-delete this article? It can be restored later.")) return;
+      await cmsMutate(`/api/admin/articles/${id}`, "DELETE", {});
+    } else if (action === "purge") {
+      if (!window.confirm("Permanently purge this article? This cannot be undone.")) return;
+      await withStepUpRetry(() => cmsMutate(`/api/admin/articles/${id}/purge`, "POST", {}));
+      cmsState.articles.editingId = null;
+      $("articleEditor").hidden = true;
+      cmsShowOk("artOk", "Article purged permanently.");
+    } else {
+      await cmsMutate(`/api/admin/articles/${id}/${action}`, "POST", {});
+    }
+    await loadArticles();
+    if (cmsState.articles.editingId) await openArticleEditor(cmsState.articles.editingId);
+  } catch (error) {
+    cmsShowError("articleFormError", error, "Action failed.");
+  }
+}
+
+// ------------------------------ media ------------------------------
+async function loadMedia(resetPage = false) {
+  const st = cmsState.media;
+  if (resetPage) st.page = 1;
+  const params = new URLSearchParams();
+  const q = $("mediaSearch").value.trim();
+  const type = $("mediaTypeFilter").value;
+  if (q) params.set("q", q);
+  if (type) params.set("type", type);
+  if ($("mediaShowDeleted").checked) params.set("deleted", "1");
+  if ($("mediaUnusedOnly").checked) params.set("unused", "1");
+  params.set("page", String(st.page));
+  params.set("pageSize", String(st.pageSize));
+  const data = await api(`/api/admin/media?${params.toString()}`);
+  st.total = data.total || 0;
+  const list = $("mediaList");
+  list.replaceChildren();
+  if (!data.media || data.media.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "No media found.";
+    list.append(empty);
+  } else {
+    for (const media of data.media) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "msg-item media-item";
+      const thumb = document.createElement("img");
+      thumb.className = "media-thumb";
+      thumb.alt = media.display_name || "";
+      thumb.loading = "lazy";
+      thumb.src = `/api/admin/media/${media.id}/content`;
+      const textBox = document.createElement("span");
+      textBox.className = "media-item-text";
+      const title = document.createElement("span");
+      title.className = "msg-title";
+      title.textContent = media.display_name || media.object_key;
+      const meta = document.createElement("span");
+      meta.className = "msg-meta";
+      meta.textContent = `${media.content_type} · ${formatBytes(media.size_bytes)} · ${media.referenced_by}${media.deleted_at ? " · deleted" : ""}`;
+      textBox.append(title, meta);
+      item.append(thumb, textBox);
+      item.addEventListener("click", () => {
+        openMediaDetail(media.id).catch((e) => cmsShowError("mediaError", e, "Could not load the media item."));
+      });
+      list.append(item);
+    }
+  }
+  $("mediaPageInfo").textContent = `Page ${st.page} — ${st.total} item${st.total === 1 ? "" : "s"}`;
+  $("mediaPrevBtn").disabled = st.page <= 1;
+  $("mediaNextBtn").disabled = st.page * st.pageSize >= st.total;
+}
+
+function refreshMediaButtons(media) {
+  const deleted = Boolean(media?.deleted_at);
+  $("mAlt").disabled = deleted;
+  $("mCaption").disabled = deleted;
+  $("mDisplayName").disabled = deleted;
+  $("saveMediaBtn").hidden = deleted;
+  $("replaceMediaBtnWrap").hidden = deleted;
+  $("softDeleteMediaBtn").hidden = deleted;
+  $("restoreMediaBtn").hidden = !deleted;
+  $("purgeMediaBtn").hidden = !deleted;
+  const parts = [
+    `Key: ${media.object_key}`,
+    `Type: ${media.content_type} · ${formatBytes(media.size_bytes)}`,
+    `Referenced by: ${media.referenced_by}`,
+  ];
+  if (deleted) {
+    parts.push(`Deleted ${formatDate(media.deleted_at)} — purgeable after ${formatDate(media.purge_eligible_at)}.`);
+  }
+  $("mediaMeta").textContent = parts.join(" · ");
+}
+
+async function openMediaDetail(id) {
+  setError($("mediaError"), null);
+  cmsShowOk("mediaOk", "");
+  cmsState.media.selectedId = id;
+  const data = await api(`/api/admin/media/${id}`);
+  const media = data.media;
+  $("mAlt").value = media.alt_text || "";
+  $("mCaption").value = media.caption || "";
+  $("mDisplayName").value = media.display_name || "";
+  const preview = $("mPreview");
+  preview.src = `/api/admin/media/${media.id}/content`;
+  preview.alt = media.display_name || "";
+  refreshMediaButtons(media);
+  $("mediaDetail").hidden = false;
+  $("mediaDetail").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function saveMediaMeta() {
+  const id = cmsState.media.selectedId;
+  if (!id) return;
+  setError($("mediaError"), null);
+  cmsShowOk("mediaOk", "");
+  try {
+    await cmsMutate(`/api/admin/media/${id}`, "PATCH", {
+      alt_text: $("mAlt").value.trim(),
+      caption: $("mCaption").value.trim(),
+      display_name: $("mDisplayName").value.trim(),
+    });
+    cmsShowOk("mediaOk", "Media metadata saved.");
+    await loadMedia();
+    await openMediaDetail(id);
+  } catch (error) {
+    cmsShowError("mediaError", error, "Could not save media metadata.");
+  }
+}
+
+async function sendMediaFile(path, file) {
+  const form = new FormData();
+  form.append("file", file);
+  const response = await fetch(path, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: authHeaders(),
+    body: form,
+  });
+  let data = null;
+  try { data = await response.json(); } catch { data = null; }
+  if (!response.ok) {
+    const error = new Error(data?.error || `request_failed_${response.status}`);
+    error.status = response.status;
+    error.payload = data;
+    throw error;
+  }
+  return data;
+}
+
+async function uploadMedia() {
+  const input = $("mediaFile");
+  const file = input.files && input.files[0];
+  if (!file) { setError($("mediaError"), "Choose an image file first (JPEG, PNG, or WebP, up to 10 MB)."); return; }
+  setError($("mediaError"), null);
+  cmsShowOk("mediaOk", "");
+  const btn = $("mediaUploadBtn");
+  setBusy(btn, true);
+  $("mediaUploadState").textContent = "Uploading…";
+  try {
+    await sendMediaFile("/api/admin/media", file);
+    input.value = "";
+    cmsShowOk("mediaOk", "Uploaded.");
+    await loadMedia(true);
+  } catch (error) {
+    cmsShowError("mediaError", error, "Upload failed. Only JPEG, PNG, or WebP up to 10 MB are accepted.");
+  } finally {
+    setBusy(btn, false);
+    $("mediaUploadState").textContent = "";
+  }
+}
+
+async function replaceMedia() {
+  const id = cmsState.media.selectedId;
+  const input = $("mediaReplaceFile");
+  const file = input.files && input.files[0];
+  if (!id || !file) { setError($("mediaError"), "Choose a replacement image first."); return; }
+  if (!window.confirm("Replace this media everywhere it is referenced? The old file is soft-deleted and the new file takes its place.")) return;
+  setError($("mediaError"), null);
+  cmsShowOk("mediaOk", "");
+  const btn = $("replaceMediaBtn");
+  setBusy(btn, true);
+  try {
+    await withStepUpRetry(() => sendMediaFile(`/api/admin/media/${id}/replace`, file));
+    input.value = "";
+    cmsShowOk("mediaOk", "Media replaced. References now point at the new file.");
+    await loadMedia();
+    await openMediaDetail(cmsState.media.selectedId);
+  } catch (error) {
+    cmsShowError("mediaError", error, "Replace failed.");
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+async function mediaTransition(action) {
+  const id = cmsState.media.selectedId;
+  if (!id) return;
+  setError($("mediaError"), null);
+  cmsShowOk("mediaOk", "");
+  try {
+    if (action === "delete") {
+      if (!window.confirm("Soft-delete this media? It can be restored within 30 days.")) return;
+      await cmsMutate(`/api/admin/media/${id}`, "DELETE", {});
+    } else if (action === "restore") {
+      await cmsMutate(`/api/admin/media/${id}/restore`, "POST", {});
+    } else if (action === "purge") {
+      if (!window.confirm("Permanently purge this media and delete its stored file? This cannot be undone.")) return;
+      await withStepUpRetry(() => cmsMutate(`/api/admin/media/${id}/purge`, "POST", {}));
+      cmsState.media.selectedId = null;
+      $("mediaDetail").hidden = true;
+      cmsShowOk("mediaOk", "Media purged permanently.");
+    }
+    await loadMedia();
+    if (cmsState.media.selectedId) await openMediaDetail(cmsState.media.selectedId);
+  } catch (error) {
+    cmsShowError("mediaError", error, "Action failed.");
+  }
+}
+
+// ------------------------------ site content ------------------------------
+async function loadSiteContent() {
+  const data = await api("/api/admin/site-content");
+  const box = $("siteContentList");
+  box.replaceChildren();
+  const entries = data.entries || [];
+  if (entries.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "No editable site content keys are registered.";
+    box.append(empty);
+    return;
+  }
+  let lastGroup = null;
+  for (const entry of entries) {
+    if (entry.group !== lastGroup) {
+      lastGroup = entry.group;
+      const heading = document.createElement("h3");
+      heading.textContent = entry.group;
+      box.append(heading);
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "site-entry";
+    const label = document.createElement("label");
+    label.className = "field";
+    label.textContent = `${entry.key} (max ${entry.maxLength} chars${entry.updated_at ? `, updated ${formatDate(entry.updated_at)}` : ", not set"})`;
+    let control;
+    if (entry.multiline) {
+      control = document.createElement("textarea");
+      control.rows = 4;
+    } else {
+      control = document.createElement("input");
+      control.type = "text";
+    }
+    control.value = entry.value || "";
+    control.maxLength = entry.maxLength;
+    control.setAttribute("aria-label", entry.key);
+    label.append(control);
+    const row = document.createElement("div");
+    row.className = "toolbar";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "btn";
+    saveBtn.textContent = "Save";
+    const status = document.createElement("span");
+    status.className = "muted small";
+    saveBtn.addEventListener("click", async () => {
+      setBusy(saveBtn, true);
+      status.textContent = "";
+      try {
+        await cmsMutate(`/api/admin/site-content/${encodeURIComponent(entry.key)}`, "PATCH", {
+          value: control.value,
+          lang: "en",
+        });
+        status.textContent = "Saved.";
+      } catch (error) {
+        status.textContent = cmsErrorText(error, "Save failed.");
+      } finally {
+        setBusy(saveBtn, false);
+      }
+    });
+    row.append(saveBtn, status);
+    wrap.append(label, row);
+    box.append(wrap);
+  }
+}
+
+// ------------------------------ audit log ------------------------------
+async function loadAudit(resetPage = false) {
+  const st = cmsState.audit;
+  if (resetPage) st.page = 1;
+  const params = new URLSearchParams();
+  const action = $("auditActionFilter").value.trim();
+  const targetType = $("auditTypeFilter").value.trim();
+  const targetId = $("auditIdFilter").value.trim();
+  if (action) params.set("action", action);
+  if (targetType) params.set("target_type", targetType);
+  if (targetId) params.set("target_id", targetId);
+  params.set("page", String(st.page));
+  params.set("pageSize", String(st.pageSize));
+  const data = await api(`/api/admin/audit-log?${params.toString()}`);
+  st.total = data.total || 0;
+  const list = $("auditList");
+  list.replaceChildren();
+  if (!data.auditLog || data.auditLog.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "No audit events match.";
+    list.append(empty);
+  } else {
+    for (const event of data.auditLog) {
+      const item = document.createElement("div");
+      item.className = "msg-item audit-item";
+      const title = document.createElement("span");
+      title.className = "msg-title";
+      const target = event.target_type ? `${event.target_type}${event.target_id ? ` #${event.target_id}` : ""}` : "—";
+      title.textContent = `${event.action} · ${target}`;
+      const meta = document.createElement("span");
+      meta.className = "msg-meta";
+      meta.textContent = `${formatDate(event.created_at)} · actor ${event.actor_user_id ?? "system"}`;
+      const payload = document.createElement("pre");
+      payload.className = "audit-meta";
+      payload.textContent = JSON.stringify(event.metadata || {});
+      item.append(title, meta, payload);
+      list.append(item);
+    }
+  }
+  $("auditPageInfo").textContent = `Page ${st.page} — ${st.total} event${st.total === 1 ? "" : "s"}`;
+  $("auditPrevBtn").disabled = st.page <= 1;
+  $("auditNextBtn").disabled = st.page * st.pageSize >= st.total;
+}
+
+// ------------------------------ wiring ------------------------------
+function wireCms() {
+  const onError = (panelId) => (error) => cmsShowError(panelId, error, "Request failed.");
+
+  // projects
+  $("projSearchBtn").addEventListener("click", () => loadProjects(true).catch(onError("projError")));
+  $("projStatusFilter").addEventListener("change", () => loadProjects(true).catch(onError("projError")));
+  $("projShowDeleted").addEventListener("change", () => loadProjects(true).catch(onError("projError")));
+  $("projPrevBtn").addEventListener("click", () => { if (cmsState.projects.page > 1) { cmsState.projects.page -= 1; loadProjects().catch(onError("projError")); } });
+  $("projNextBtn").addEventListener("click", () => { cmsState.projects.page += 1; loadProjects().catch(onError("projError")); });
+  $("newProjectBtn").addEventListener("click", () => openProjectEditor(null).catch(onError("projError")));
+  $("cancelProjectBtn").addEventListener("click", () => { $("projectEditor").hidden = true; cmsState.projects.editingId = null; });
+  $("saveProjectBtn").addEventListener("click", () => saveProject());
+  $("publishProjectBtn").addEventListener("click", () => projectTransition("publish"));
+  $("unpublishProjectBtn").addEventListener("click", () => projectTransition("unpublish"));
+  $("archiveProjectBtn").addEventListener("click", () => projectTransition("archive"));
+  $("restoreProjectBtn").addEventListener("click", () => projectTransition("restore"));
+  $("deleteProjectBtn").addEventListener("click", () => projectTransition("delete"));
+  $("purgeProjectBtn").addEventListener("click", () => projectTransition("purge"));
+
+  // articles
+  $("artSearchBtn").addEventListener("click", () => loadArticles(true).catch(onError("artError")));
+  $("artStatusFilter").addEventListener("change", () => loadArticles(true).catch(onError("artError")));
+  $("artShowDeleted").addEventListener("change", () => loadArticles(true).catch(onError("artError")));
+  $("artPrevBtn").addEventListener("click", () => { if (cmsState.articles.page > 1) { cmsState.articles.page -= 1; loadArticles().catch(onError("artError")); } });
+  $("artNextBtn").addEventListener("click", () => { cmsState.articles.page += 1; loadArticles().catch(onError("artError")); });
+  $("newArticleBtn").addEventListener("click", () => openArticleEditor(null).catch(onError("artError")));
+  $("cancelArticleBtn").addEventListener("click", () => { $("articleEditor").hidden = true; cmsState.articles.editingId = null; });
+  $("saveArticleBtn").addEventListener("click", () => saveArticle());
+  $("previewArticleBtn").addEventListener("click", () => previewArticle());
+  $("publishArticleBtn").addEventListener("click", () => articleTransition("publish"));
+  $("unpublishArticleBtn").addEventListener("click", () => articleTransition("unpublish"));
+  $("archiveArticleBtn").addEventListener("click", () => articleTransition("archive"));
+  $("restoreArticleBtn").addEventListener("click", () => articleTransition("restore"));
+  $("deleteArticleBtn").addEventListener("click", () => articleTransition("delete"));
+  $("purgeArticleBtn").addEventListener("click", () => articleTransition("purge"));
+
+  // media
+  $("mediaSearchBtn").addEventListener("click", () => loadMedia(true).catch(onError("mediaError")));
+  $("mediaTypeFilter").addEventListener("change", () => loadMedia(true).catch(onError("mediaError")));
+  $("mediaShowDeleted").addEventListener("change", () => loadMedia(true).catch(onError("mediaError")));
+  $("mediaUnusedOnly").addEventListener("change", () => loadMedia(true).catch(onError("mediaError")));
+  $("mediaPrevBtn").addEventListener("click", () => { if (cmsState.media.page > 1) { cmsState.media.page -= 1; loadMedia().catch(onError("mediaError")); } });
+  $("mediaNextBtn").addEventListener("click", () => { cmsState.media.page += 1; loadMedia().catch(onError("mediaError")); });
+  $("mediaUploadBtn").addEventListener("click", () => uploadMedia());
+  $("saveMediaBtn").addEventListener("click", () => saveMediaMeta());
+  $("replaceMediaBtn").addEventListener("click", () => replaceMedia());
+  $("softDeleteMediaBtn").addEventListener("click", () => mediaTransition("delete"));
+  $("restoreMediaBtn").addEventListener("click", () => mediaTransition("restore"));
+  $("purgeMediaBtn").addEventListener("click", () => mediaTransition("purge"));
+
+  // site content is rendered (with its own buttons) by loadSiteContent.
+
+  // audit
+  $("auditSearchBtn").addEventListener("click", () => loadAudit(true).catch(onError("auditError")));
+  $("auditPrevBtn").addEventListener("click", () => { if (cmsState.audit.page > 1) { cmsState.audit.page -= 1; loadAudit().catch(onError("auditError")); } });
+  $("auditNextBtn").addEventListener("click", () => { cmsState.audit.page += 1; loadAudit().catch(onError("auditError")); });
 }
 
 // ---------- wiring ----------
@@ -581,6 +1411,7 @@ function wire() {
 
 async function init() {
   wire();
+  wireCms();
   try {
     const status = await api("/api/public/status");
     state.environment = status.environment || "";

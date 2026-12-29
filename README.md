@@ -34,6 +34,27 @@ requests) with a Workers Static Assets + Worker + D1 backend:
   services. Message contents and IPs are never written to logs (rate-limit
   identifiers are HMAC-hashed).
 
+## CMS (projects, articles, media, site content)
+
+The admin shell at `/admin` now also manages the portfolio CMS — Projects,
+Articles, Media library, Site content, and the Audit log — on top of Messages
+and Security. Content lives in D1 (`migrations/0002_content_cms.sql`); image
+bytes live in the private `MEDIA` R2 binding and are served publicly only
+while referenced by published content (`Cache-Control: no-store`). Every CMS
+mutation (including message status/delete/export) commits a `cms_audit_log`
+row atomically with the change; permanent purging and media replacement of
+published references additionally require a passkey step-up. Uploads are
+JPEG/PNG/WebP ≤10 MB verified by magic bytes, with the pre-parse multipart
+gate documented in the ops guide.
+
+**Status:** implemented and locally tested (102 unit tests; 35 Wrangler-local
+D1/R2-emulation E2E checks; 13 integration checks). It has **not** been
+deployed: no real database has migration 0002 applied and no R2 bucket exists
+yet. The homepage (`public/index.html`) is still static and does not consume
+the public CMS APIs yet. See `docs/cms-operations.md` for architecture,
+environment variables, staging/production prerequisites, deployment,
+backup/restore, rollback, and known limitations — read it before deploying.
+
 ## Local development
 
 Prerequisites: Node 20+, `npm install` (installs Wrangler as the only
