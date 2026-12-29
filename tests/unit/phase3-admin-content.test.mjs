@@ -127,6 +127,32 @@ class FakeDB {
       this.sessions.push(row);
       return { success: true, meta: { changes: 1, last_row_id: 0 } };
     }
+    if (sql.includes("INSERT INTO cms_audit_log") && sql.includes(" SELECT ?, ?, ?, ?, ?, ? WHERE ")) {
+      if (this.failAuditInsert) throw new Error("simulated audit insert failure");
+      const cond = sql.slice(sql.indexOf(" WHERE ") + 7);
+      let pass;
+      if (cond.includes("FROM projects WHERE id = ? AND deleted_at IS NULL AND status = 'draft'")) {
+        const row = this.projects.find((r) => r.id === p[6]);
+        pass = Boolean(row && !row.deleted_at && row.status === "draft" && row.updated_at === p[7]);
+      } else if (cond.includes("FROM articles WHERE id = ? AND deleted_at IS NULL AND status = 'draft'")) {
+        const row = this.articles.find((r) => r.id === p[6]);
+        pass = Boolean(row && !row.deleted_at && row.status === "draft" && row.updated_at === p[7]);
+      } else if (cond.startsWith("NOT EXISTS (SELECT 1 FROM projects")) {
+        pass = !this.projects.some((r) => r.id === p[6]);
+      } else if (cond.startsWith("NOT EXISTS (SELECT 1 FROM articles")) {
+        pass = !this.articles.some((r) => r.id === p[6]);
+      } else {
+        throw new Error("FakeDB: unhandled conditional audit: " + cond);
+      }
+      if (pass && cond.includes("FROM cms_audit_log")) {
+        const m = cond.match(/action = '([^']+)'/);
+        if (m) pass = !this.audit.some((a) => a.action === m[1] && a.target_id === p[7]);
+      }
+      if (!pass) return { success: true, meta: { changes: 0 } };
+      const row = { id: this.nextAuditId++, actor_user_id: p[0], action: p[1], target_type: p[2], target_id: p[3], metadata: p[4], created_at: p[5] };
+      this.audit.push(row);
+      return { success: true, meta: { changes: 1, last_row_id: row.id } };
+    }
     if (sql.includes("INSERT INTO cms_audit_log")) {
       if (this.failAuditInsert) throw new Error("simulated audit insert failure");
       const cols = parseCols(sql);
@@ -160,11 +186,35 @@ class FakeDB {
       else this.siteContent.push({ key: p[0], lang: p[1], value: p[2], updated_at: p[3] });
       return { success: true, meta: { changes: 1 } };
     }
+    if (sql.startsWith("UPDATE projects") && sql.includes("status = 'draft'") && sql.includes("deleted_at = ?")) {
+      const row = this.projects.find((r) => r.id === p[1]);
+      if (!row || row.deleted_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      applySet(row, sql, p);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE projects") && sql.includes("SET updated_at = ?") && sql.includes("AND updated_at = ?")) {
+      const row = this.projects.find((r) => r.id === p[1]);
+      if (!row || row.deleted_at || row.updated_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      row.updated_at = p[0];
+      return { success: true, meta: { changes: 1 } };
+    }
     if (sql.startsWith("UPDATE projects")) {
       const id = p[p.length - 1];
       const row = this.projects.find((r) => r.id === id);
       if (!row) return { success: true, meta: { changes: 0 } };
       applySet(row, sql, p);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE articles") && sql.includes("status = 'draft'") && sql.includes("deleted_at = ?")) {
+      const row = this.articles.find((r) => r.id === p[1]);
+      if (!row || row.deleted_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      applySet(row, sql, p);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE articles") && sql.includes("SET updated_at = ?") && sql.includes("AND updated_at = ?")) {
+      const row = this.articles.find((r) => r.id === p[1]);
+      if (!row || row.deleted_at || row.updated_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      row.updated_at = p[0];
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE articles")) {

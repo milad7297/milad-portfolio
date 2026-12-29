@@ -12,7 +12,7 @@
 
 import { ApiError, assertSameOrigin, jsonResponse, readJsonBody } from "./http.js";
 import { consumeStepUp, requireFullSession } from "./auth.js";
-import { cmsAuditStatement, cmsConditionalAuditStatement, commitWithAudit } from "./cms-audit.js";
+import { cmsAuditMarkerTimestamp, cmsAuditStatement, cmsConditionalAuditStatement, commitWithAudit } from "./cms-audit.js";
 import { fetchPublicMediaByIds, parseGalleryIds } from "./media.js";
 import { consumeRateLimit, limitFromEnv } from "./ratelimit.js";
 import { escapeLike, nowSeconds, parsePositiveInt, truncateUtf8 } from "./util.js";
@@ -312,6 +312,16 @@ function invalidFields(fields) {
 // True only when both statements of a mutation+audit batch applied one row.
 function batchPairApplied(results) {
   return results?.[0]?.meta?.changes === 1 && results?.[1]?.meta?.changes === 1;
+}
+
+// True only when all three statements of a marker batch applied one row
+// (conditional mutation, marker-conditional audit, marker restore).
+function batchTripleApplied(results) {
+  return (
+    results?.[0]?.meta?.changes === 1 &&
+    results?.[1]?.meta?.changes === 1 &&
+    results?.[2]?.meta?.changes === 1
+  );
 }
 
 // Returns the trimmed/normalized string, or null when invalid (wrong type,
@@ -839,18 +849,43 @@ export async function handleRestoreAdminProject(request, env, params) {
   const mediaRefWarnings = [...new Set(refIds.filter((refId) => !mediaUsable(byId.get(refId))))];
 
   const now = nowSeconds();
-  await commitWithAudit(
+  // L7: conditional restore. The UPDATE carries an exact deleted_at
+  // compare-and-swap on the observed soft-delete timestamp and writes a
+  // per-batch updated_at marker; the conditional audit requires that
+  // marker; a third statement restores whole-second updated_at guarded by
+  // the marker. A concurrent purge (row gone), concurrent restore
+  // (deleted_at already NULL), or restore+re-delete cycle therefore
+  // changes no data and writes no spurious audit — and the loser reloads
+  // to a deterministic 404/409 instead of dereferencing a missing row.
+  const marker = cmsAuditMarkerTimestamp(now);
+  const results = await commitWithAudit(
     db,
-    db.prepare("UPDATE projects SET deleted_at = NULL, status = 'draft', updated_at = ? WHERE id = ?").bind(now, id),
-    cmsAuditStatement(db, {
+    db
+      .prepare("UPDATE projects SET deleted_at = NULL, status = 'draft', updated_at = ? WHERE id = ? AND deleted_at = ?")
+      .bind(marker, id, row.deleted_at),
+    cmsConditionalAuditStatement(db, {
       actorUserId: session.user_id,
       action: "project_restored",
       targetType: "project",
       targetId: id,
       metadata: { from: row.status, to: "draft", media_ref_warnings: mediaRefWarnings },
+      conditionSql:
+        "EXISTS (SELECT 1 FROM projects WHERE id = ? AND deleted_at IS NULL AND status = 'draft' AND updated_at = ?)",
+      conditionBinds: [id, marker],
     }),
+    db
+      .prepare("UPDATE projects SET updated_at = ? WHERE id = ? AND updated_at = ? AND deleted_at IS NULL")
+      .bind(now, id, marker),
   );
-  const [project] = await projectViews(db, [await getProjectRow(db, id)]);
+  if (!batchTripleApplied(results)) {
+    const current = await getProjectRow(db, id);
+    if (!current) throw new ApiError(404, "not_found");
+    if (current.deleted_at === null || current.deleted_at === undefined) throw new ApiError(409, "not_deleted");
+    throw new ApiError(409, "conflict");
+  }
+  const restoredRow = await getProjectRow(db, id);
+  if (!restoredRow) throw new ApiError(404, "not_found");
+  const [project] = await projectViews(db, [restoredRow]);
   return jsonResponse(200, { project, media_ref_warnings: mediaRefWarnings });
 }
 
@@ -882,8 +917,11 @@ export async function handlePurgeAdminProject(request, env, params) {
       cover_media_id: row.cover_media_id ?? null,
       gallery_media_ids: parseGalleryIds(row.gallery),
     },
-    conditionSql: "NOT EXISTS (SELECT 1 FROM projects WHERE id = ?)",
-    conditionBinds: [id],
+    // L1 delete discrimination: row gone AND no prior purge audit for this
+    // (never-reused) id, so only the winning deleter audits.
+    conditionSql:
+      "NOT EXISTS (SELECT 1 FROM projects WHERE id = ?) AND NOT EXISTS (SELECT 1 FROM cms_audit_log WHERE action = 'project_purged' AND target_type = 'project' AND target_id = ?)",
+    conditionBinds: [id, id],
   });
   const results = await commitWithAudit(db, stmt, audit);
   if (!batchPairApplied(results)) {
@@ -1101,18 +1139,38 @@ export async function handleRestoreAdminArticle(request, env, params) {
   const mediaRefWarnings = [...new Set(refIds.filter((refId) => !mediaUsable(byId.get(refId))))];
 
   const now = nowSeconds();
-  await commitWithAudit(
+  // L7: conditional restore, mirroring handleRestoreAdminProject — exact
+  // deleted_at compare-and-swap, per-batch updated_at marker, conditional
+  // audit requiring the marker, marker restore as statement three.
+  const marker = cmsAuditMarkerTimestamp(now);
+  const results = await commitWithAudit(
     db,
-    db.prepare("UPDATE articles SET deleted_at = NULL, status = 'draft', updated_at = ? WHERE id = ?").bind(now, id),
-    cmsAuditStatement(db, {
+    db
+      .prepare("UPDATE articles SET deleted_at = NULL, status = 'draft', updated_at = ? WHERE id = ? AND deleted_at = ?")
+      .bind(marker, id, row.deleted_at),
+    cmsConditionalAuditStatement(db, {
       actorUserId: session.user_id,
       action: "article_restored",
       targetType: "article",
       targetId: id,
       metadata: { from: row.status, to: "draft", media_ref_warnings: mediaRefWarnings },
+      conditionSql:
+        "EXISTS (SELECT 1 FROM articles WHERE id = ? AND deleted_at IS NULL AND status = 'draft' AND updated_at = ?)",
+      conditionBinds: [id, marker],
     }),
+    db
+      .prepare("UPDATE articles SET updated_at = ? WHERE id = ? AND updated_at = ? AND deleted_at IS NULL")
+      .bind(now, id, marker),
   );
-  const [article] = await articleViews(db, [await getArticleRow(db, id)]);
+  if (!batchTripleApplied(results)) {
+    const current = await getArticleRow(db, id);
+    if (!current) throw new ApiError(404, "not_found");
+    if (current.deleted_at === null || current.deleted_at === undefined) throw new ApiError(409, "not_deleted");
+    throw new ApiError(409, "conflict");
+  }
+  const restoredRow = await getArticleRow(db, id);
+  if (!restoredRow) throw new ApiError(404, "not_found");
+  const [article] = await articleViews(db, [restoredRow]);
   return jsonResponse(200, { article, media_ref_warnings: mediaRefWarnings });
 }
 
@@ -1136,8 +1194,9 @@ export async function handlePurgeAdminArticle(request, env, params) {
       slug: row.slug,
       cover_media_id: row.cover_media_id ?? null,
     },
-    conditionSql: "NOT EXISTS (SELECT 1 FROM articles WHERE id = ?)",
-    conditionBinds: [id],
+    conditionSql:
+      "NOT EXISTS (SELECT 1 FROM articles WHERE id = ?) AND NOT EXISTS (SELECT 1 FROM cms_audit_log WHERE action = 'article_purged' AND target_type = 'article' AND target_id = ?)",
+    conditionBinds: [id, id],
   });
   const results = await commitWithAudit(db, stmt, audit);
   if (!batchPairApplied(results)) {

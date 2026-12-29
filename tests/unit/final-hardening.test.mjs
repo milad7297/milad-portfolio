@@ -153,6 +153,13 @@ class FakeDB {
       const raw = unescapeLikePattern(p[idx]).toLowerCase();
       rows = rows.filter((r) => `${r.display_name} ${r.object_key}`.toLowerCase().includes(raw));
     }
+    if (sql.includes("NOT EXISTS (SELECT 1 FROM projects")) {
+      rows = rows.filter((r) => {
+        const inProject = this.projects.some((pr) => !pr.deleted_at && (pr.cover_media_id === r.id || parseGalleryIdsFake(pr.gallery).includes(r.id)));
+        const inArticle = this.articles.some((a) => !a.deleted_at && a.cover_media_id === r.id);
+        return !inProject && !inArticle;
+      });
+    }
     return rows;
   }
 
@@ -243,9 +250,15 @@ class FakeDB {
       else if (cond.includes("FROM messages WHERE id = ? AND status = ?")) {
         const row = this.messages.find((r) => r.id === p[6]);
         pass = Boolean(row && row.status === p[7] && row.updated_at === p[8]);
+      } else if (cond.includes("FROM projects WHERE id = ? AND deleted_at IS NULL AND status = 'draft'")) {
+        const row = this.projects.find((r) => r.id === p[6]);
+        pass = Boolean(row && !row.deleted_at && row.status === "draft" && row.updated_at === p[7]);
+      } else if (cond.includes("FROM articles WHERE id = ? AND deleted_at IS NULL AND status = 'draft'")) {
+        const row = this.articles.find((r) => r.id === p[6]);
+        pass = Boolean(row && !row.deleted_at && row.status === "draft" && row.updated_at === p[7]);
       } else if (cond.includes("deleted_at = ?")) {
         const row = this.media.find((r) => r.id === p[6]);
-        pass = Boolean(row && row.deleted_at === p[7]);
+        pass = Boolean(row && row.deleted_at === p[7] && row.updated_at === p[8]);
       } else if (cond.includes("alt_text = ?")) {
         const row = this.media.find((r) => r.id === p[6]);
         pass = Boolean(row && !row.deleted_at && row.updated_at === p[7] && row.alt_text === p[8] && row.caption === p[9] && row.display_name === p[10]);
@@ -255,12 +268,20 @@ class FakeDB {
       } else {
         throw new Error("FakeDB: unhandled conditional audit: " + cond);
       }
+      // L1/L2 delete discrimination: a prior purge/delete audit for the
+      // same (never-reused) target id suppresses the loser's audit.
+      if (pass && cond.includes("FROM cms_audit_log")) {
+        const m = cond.match(/action = '([^']+)'/);
+        if (m) pass = !this.audit.some((a) => a.action === m[1] && a.target_id === p[7]);
+      }
       if (!pass) return { success: true, meta: { changes: 0 } };
       const row = { id: this.nextAuditId++, actor_user_id: p[0], action: p[1], target_type: p[2], target_id: p[3], metadata: p[4], created_at: p[5] };
       this.audit.push(row);
       return { success: true, meta: { changes: 1, last_row_id: row.id } };
     }
     if (sql.includes("INSERT INTO cms_audit_log") && sql.includes("'media_replaced'")) {
+      const oldForAudit = this.media.find((r) => r.id === p[3]);
+      if (!oldForAudit || oldForAudit.deleted_at !== p[4]) return { success: true, meta: { changes: 0 } };
       const row = {
         id: this.nextAuditId++, actor_user_id: p[0], action: "media_replaced", target_type: "media",
         target_id: this.lastInsertId,
@@ -279,6 +300,23 @@ class FakeDB {
       this.audit.push(row);
       return { success: true, meta: { changes: 1, last_row_id: row.id } };
     }
+    if (sql.includes("INSERT INTO media") && sql.includes("SELECT")) {
+      // Replace conditional insert: binds = 8 value params, then oldId, marker.
+      const oldForInsert = this.media.find((r) => r.id === p[8]);
+      if (!oldForInsert || oldForInsert.deleted_at || oldForInsert.updated_at !== p[9]) {
+        return { success: true, meta: { changes: 0, last_row_id: 0 } };
+      }
+      const row = {
+        id: this.nextMediaId++, object_key: p[0], display_name: p[1], content_type: p[2],
+        size_bytes: p[3], alt_text: p[4], caption: p[5], created_at: p[6], updated_at: p[7], deleted_at: null,
+      };
+      if (this.media.some((m) => m.object_key === row.object_key)) {
+        throw new Error("UNIQUE constraint failed: media.object_key");
+      }
+      this.media.push(row);
+      this.lastInsertId = row.id;
+      return { success: true, meta: { changes: 1, last_row_id: row.id } };
+    }
     if (sql.includes("INSERT INTO media")) {
       const cols = parseCols(sql);
       const vals = parseValues(sql, p);
@@ -292,9 +330,19 @@ class FakeDB {
       return { success: true, meta: { changes: 1, last_row_id: row.id } };
     }
     if (sql.startsWith("UPDATE media")) {
+      if (sql.includes("(? = 1 OR")) {
+        // Replace claim: [marker, oldId, oldAlt, oldCaption, consumedFlag, projCoverId, projGalleryId, now, artCoverId]
+        const row = this.media.find((r) => r.id === p[1]);
+        if (!row || row.deleted_at) return { success: true, meta: { changes: 0 } };
+        if (row.alt_text !== p[2] || row.caption !== p[3]) return { success: true, meta: { changes: 0 } };
+        if (p[4] !== 1 && this.publishedRefCount(p[1], p[7]) > 0) return { success: true, meta: { changes: 0 } };
+        row.updated_at = p[0];
+        return { success: true, meta: { changes: 1 } };
+      }
       if (sql.includes("AND (? <> ''")) {
         const row = this.media.find((r) => r.id === p[4]);
         if (!row || row.deleted_at || row.updated_at !== p[5]) return { success: true, meta: { changes: 0 } };
+        if (row.alt_text !== p[11] || row.caption !== p[12] || row.display_name !== p[13]) return { success: true, meta: { changes: 0 } };
         if (p[6] === "" && this.publishedRefCount(p[4], p[9]) > 0) return { success: true, meta: { changes: 0 } };
         applySet(row, sql, p);
         return { success: true, meta: { changes: 1 } };
@@ -308,8 +356,25 @@ class FakeDB {
       }
       if (sql.includes("deleted_at IS NOT NULL AND deleted_at > ?")) {
         const row = this.media.find((r) => r.id === p[1]);
-        if (!row || !row.deleted_at || !(row.deleted_at > p[2])) return { success: true, meta: { changes: 0 } };
+        if (!row || !row.deleted_at || !(row.deleted_at > p[2]) || row.deleted_at !== p[3]) return { success: true, meta: { changes: 0 } };
         applySet(row, sql, p);
+        return { success: true, meta: { changes: 1 } };
+      }
+      if (sql.includes("SET updated_at = ?") && sql.includes("AND updated_at = ?")) {
+        // Marker-restore statements: [now, id, marker(, deleted_at)]
+        const row = this.media.find((r) => r.id === p[1]);
+        if (!row || row.updated_at !== p[2]) return { success: true, meta: { changes: 0 } };
+        if (sql.includes("deleted_at IS NULL") && row.deleted_at) return { success: true, meta: { changes: 0 } };
+        if (sql.includes("AND deleted_at = ?") && row.deleted_at !== p[3]) return { success: true, meta: { changes: 0 } };
+        row.updated_at = p[0];
+        return { success: true, meta: { changes: 1 } };
+      }
+      if (sql.includes("SET deleted_at = ?") && sql.includes("AND updated_at = ?") && !sql.includes("NOT EXISTS")) {
+        // Replace soft-delete-old: [now, now, oldId, marker]
+        const row = this.media.find((r) => r.id === p[2]);
+        if (!row || row.deleted_at || row.updated_at !== p[3]) return { success: true, meta: { changes: 0 } };
+        row.deleted_at = p[0];
+        row.updated_at = p[1];
         return { success: true, meta: { changes: 1 } };
       }
       if (sql.includes("WHERE id = ? AND deleted_at IS NULL") && !sql.includes("updated_at = ?")) {
@@ -343,6 +408,16 @@ class FakeDB {
       return { success: true, meta: { changes: 1, last_row_id: row.id } };
     }
     if (sql.startsWith("UPDATE projects") && sql.includes("last_insert_rowid()")) {
+      const markerOk = (oldId, marker) => {
+        const r = this.media.find((m) => m.id === oldId);
+        return Boolean(r && !r.deleted_at && r.updated_at === marker);
+      };
+      if (sql.includes("cover_media_id = last_insert_rowid()") && !markerOk(p[1], p[p.length - 1])) {
+        return { success: true, meta: { changes: 0 } };
+      }
+      if (!sql.includes("cover_media_id = last_insert_rowid()") && !markerOk(p[0], p[p.length - 1])) {
+        return { success: true, meta: { changes: 0 } };
+      }
       const newId = this.lastInsertId;
       let changes = 0;
       if (sql.includes("cover_media_id = last_insert_rowid()")) {
@@ -364,6 +439,18 @@ class FakeDB {
       this.projects.splice(idx, 1);
       return { success: true, meta: { changes: 1 } };
     }
+    if (sql.startsWith("UPDATE projects") && sql.includes("status = 'draft'") && sql.includes("deleted_at = ?")) {
+      const row = this.projects.find((r) => r.id === p[1]);
+      if (!row || row.deleted_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      applySet(row, sql, p);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE projects") && sql.includes("SET updated_at = ?") && sql.includes("AND updated_at = ?")) {
+      const row = this.projects.find((r) => r.id === p[1]);
+      if (!row || row.deleted_at || row.updated_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      row.updated_at = p[0];
+      return { success: true, meta: { changes: 1 } };
+    }
     if (sql.startsWith("UPDATE projects")) {
       const id = p[p.length - 1];
       const row = this.projects.find((r) => r.id === id);
@@ -381,6 +468,10 @@ class FakeDB {
       return { success: true, meta: { changes: 1, last_row_id: row.id } };
     }
     if (sql.startsWith("UPDATE articles") && sql.includes("cover_media_id = last_insert_rowid()")) {
+      {
+        const r = this.media.find((m) => m.id === p[1]);
+        if (!r || r.deleted_at || r.updated_at !== p[p.length - 1]) return { success: true, meta: { changes: 0 } };
+      }
       const newId = this.lastInsertId;
       let changes = 0;
       for (const a of this.articles) {
@@ -392,6 +483,18 @@ class FakeDB {
       const idx = this.articles.findIndex((r) => r.id === p[0] && r.deleted_at !== null && r.deleted_at !== undefined);
       if (idx === -1) return { success: true, meta: { changes: 0 } };
       this.articles.splice(idx, 1);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE articles") && sql.includes("status = 'draft'") && sql.includes("deleted_at = ?")) {
+      const row = this.articles.find((r) => r.id === p[1]);
+      if (!row || row.deleted_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      applySet(row, sql, p);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE articles") && sql.includes("SET updated_at = ?") && sql.includes("AND updated_at = ?")) {
+      const row = this.articles.find((r) => r.id === p[1]);
+      if (!row || row.deleted_at || row.updated_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      row.updated_at = p[0];
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE articles")) {
@@ -411,6 +514,12 @@ class FakeDB {
       const row = this.sessions.find((s) => s.token_hash === p[p.length - 1]);
       if (row) applySet(row, sql, p);
       return { success: true, meta: { changes: row ? 1 : 0 } };
+    }
+    if (sql.startsWith("UPDATE messages") && sql.includes("SET updated_at = ?") && sql.includes("AND updated_at = ?")) {
+      const row = this.messages.find((r) => r.id === p[1]);
+      if (!row || row.updated_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      row.updated_at = p[0];
+      return { success: true, meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE messages")) {
       const row = this.messages.find((r) => r.id === p[2]);
@@ -464,6 +573,7 @@ class FakeDB {
       return { count: cur.count };
     }
     if (sql.includes("COUNT(*)")) {
+      if (sql.includes("FROM media")) return { total: this.mediaFiltered(stmt).length };
       if (sql.includes("FROM projects")) return { total: this.projectsFiltered(stmt).length };
       if (sql.includes("FROM articles")) return { total: this.articlesFiltered(stmt).length };
       if (sql.includes("FROM cms_audit_log")) return { total: this.auditFiltered(stmt).length };
@@ -534,19 +644,20 @@ class FakeDB {
       }
       return rows;
     };
-    if (sql.includes("FROM projects")) {
+    const primaryTable = sql.match(/\bFROM (media|projects|articles|messages|site_content|cms_audit_log)\b/)?.[1];
+    if (primaryTable === "projects") {
       const rows = this.projectsFiltered(stmt);
       if (sql.includes("updated_at DESC")) rows.sort((a, b) => (a.sort_order - b.sort_order) || (b.updated_at - a.updated_at) || (b.id - a.id));
       else rows.sort((a, b) => (a.sort_order - b.sort_order) || ((b.published_at ?? -1) - (a.published_at ?? -1)) || (b.id - a.id));
       return { results: paginate(rows).map((r) => ({ ...r })) };
     }
-    if (sql.includes("FROM articles")) {
+    if (primaryTable === "articles") {
       const rows = this.articlesFiltered(stmt);
       if (sql.includes("updated_at DESC")) rows.sort((a, b) => (b.updated_at - a.updated_at) || (b.id - a.id));
       else rows.sort((a, b) => ((b.published_at ?? -1) - (a.published_at ?? -1)) || (b.id - a.id));
       return { results: paginate(rows).map((r) => ({ ...r })) };
     }
-    if (sql.includes("FROM media")) {
+    if (primaryTable === "media") {
       if (sql.includes("id IN (")) {
         const ids = new Set(p);
         const onlyLive = sql.includes("deleted_at IS NULL");
@@ -556,7 +667,7 @@ class FakeDB {
       rows.sort((a, b) => (b.created_at - a.created_at) || (b.id - a.id));
       return { results: paginate(rows).map((r) => ({ ...r })) };
     }
-    if (sql.includes("FROM messages")) {
+    if (primaryTable === "messages") {
       const rows = this.messagesFiltered(stmt);
       if (/ORDER BY id ASC/.test(sql)) {
         rows.sort((a, b) => a.id - b.id);
@@ -566,10 +677,10 @@ class FakeDB {
       rows.sort((a, b) => (b.created_at - a.created_at) || (b.id - a.id));
       return { results: paginate(rows).map((r) => ({ ...r })) };
     }
-    if (sql.includes("FROM site_content")) {
+    if (primaryTable === "site_content") {
       return { results: this.siteContent.filter((r) => r.lang === "en").map((r) => ({ ...r })) };
     }
-    if (sql.includes("FROM cms_audit_log")) {
+    if (primaryTable === "cms_audit_log") {
       const rows = this.auditFiltered(stmt);
       rows.sort((a, b) => (b.created_at - a.created_at) || (b.id - a.id));
       return { results: paginate(rows).map((r) => ({ ...r })) };
@@ -1390,4 +1501,413 @@ test("messages: truncated CSV export reports header flag and audits count/trunca
   const audits = auditOf(ctx, "messages_exported");
   assert.equal(audits.length, 1);
   assert.deepEqual(JSON.parse(audits[0].metadata), { format: "csv", count: 10000, truncated: true });
+});
+
+// ------------------------------------------------------- audit remediation
+// Regression tests for the independent-audit findings L1-L7 + I1-I4.
+// Same-second races freeze Date.now so the handler's `now` and the
+// simulated concurrent writer's timestamp are deterministically equal —
+// the exact ambiguity the marker/CAS mechanisms must resolve.
+
+function freezeNow(seconds) {
+  const orig = Date.now;
+  Date.now = () => seconds * 1000;
+  return () => { Date.now = orig; };
+}
+const FIXED = 1700000000;
+
+test("L1: same-second PATCH race -> 409, no spurious audit (marker discrimination)", async () => {
+  const ctx = await makeEnv();
+  const media = await uploadOk(ctx, jpegBytes());
+  await setAltOk(ctx, media.id, "Original alt");
+  const auditBefore = auditOf(ctx, "media_metadata_updated").length;
+  const unfreeze = freezeNow(FIXED);
+  try {
+    ctx.db.beforeBatch = (db) => {
+      const row = db.media.find((m) => m.id === media.id);
+      row.alt_text = "Raced alt";
+      row.updated_at = FIXED;
+    };
+    const res = await call(ctx, "PATCH", `/api/admin/media/${media.id}`, { json: { alt_text: "Raced alt" } });
+    assert.equal(res.status, 409);
+    assert.equal((await body(res)).error, "conflict");
+  } finally { unfreeze(); }
+  assert.equal(ctx.db.media.find((m) => m.id === media.id).alt_text, "Raced alt");
+  assert.equal(auditOf(ctx, "media_metadata_updated").length, auditBefore, "loser writes no audit despite identical post-state");
+});
+
+test("L1/I4: concurrent caption change in same second blocks PATCH, stale caption never overwritten", async () => {
+  const ctx = await makeEnv();
+  const media = await uploadOk(ctx, jpegBytes());
+  assert.equal((await call(ctx, "PATCH", `/api/admin/media/${media.id}`, { json: { alt_text: "A0", caption: "C0" } })).status, 200);
+  const auditBefore = auditOf(ctx, "media_metadata_updated").length;
+  const unfreeze = freezeNow(FIXED);
+  try {
+    ctx.db.beforeBatch = (db) => {
+      const row = db.media.find((m) => m.id === media.id);
+      row.caption = "racer caption";
+      row.updated_at = FIXED;
+    };
+    const res = await call(ctx, "PATCH", `/api/admin/media/${media.id}`, { json: { alt_text: "A1" } });
+    assert.equal(res.status, 409);
+    assert.equal((await body(res)).error, "conflict");
+  } finally { unfreeze(); }
+  const row = ctx.db.media.find((m) => m.id === media.id);
+  assert.equal(row.caption, "racer caption", "concurrent caption preserved");
+  assert.equal(row.alt_text, "A0", "loser alt change not applied");
+  assert.equal(auditOf(ctx, "media_metadata_updated").length, auditBefore);
+});
+
+test("L1: same-second double soft-delete -> loser 404, exactly one audit (winner simulated)", async () => {
+  const ctx = await makeEnv();
+  const media = await uploadOk(ctx, jpegBytes());
+  const unfreeze = freezeNow(FIXED);
+  try {
+    ctx.db.beforeBatch = (db) => {
+      const row = db.media.find((m) => m.id === media.id);
+      row.deleted_at = FIXED;
+      row.updated_at = FIXED;
+      db.audit.push({ id: db.nextAuditId++, actor_user_id: 1, action: "media_soft_deleted", target_type: "media", target_id: media.id, metadata: "{}", created_at: FIXED });
+    };
+    const res = await call(ctx, "DELETE", `/api/admin/media/${media.id}`);
+    // Reload finds the row soft-deleted by the winner -> deterministic 404.
+    assert.equal(res.status, 404);
+    assert.equal((await body(res)).error, "not_found");
+  } finally { unfreeze(); }
+  assert.equal(ctx.db.media.find((m) => m.id === media.id).deleted_at, FIXED);
+  assert.equal(auditOf(ctx, "media_soft_deleted").length, 1, "only the winner's audit exists");
+});
+
+test("L1: same-second double restore -> loser 409 not_deleted, no duplicate audit", async () => {
+  const ctx = await makeEnv();
+  const media = await uploadOk(ctx, jpegBytes());
+  assert.equal((await call(ctx, "DELETE", `/api/admin/media/${media.id}`)).status, 200);
+  ctx.db.media.find((m) => m.id === media.id).deleted_at = FIXED - 100;
+  const unfreeze = freezeNow(FIXED);
+  try {
+    ctx.db.beforeBatch = (db) => {
+      const row = db.media.find((m) => m.id === media.id);
+      row.deleted_at = null;
+      row.updated_at = FIXED;
+    };
+    const res = await call(ctx, "POST", `/api/admin/media/${media.id}/restore`);
+    assert.equal(res.status, 409);
+    assert.equal((await body(res)).error, "not_deleted");
+  } finally { unfreeze(); }
+  assert.equal(ctx.db.media.find((m) => m.id === media.id).deleted_at, null);
+  assert.equal(auditOf(ctx, "media_restored").length, 0, "loser restore writes no audit");
+});
+
+test("L1/I4: message no-op status writes no audit and changes nothing; real change still audits", async () => {
+  const ctx = await makeEnv();
+  const msg = seedMessage(ctx, { status: "new", updated_at: 12345 });
+  let res = await call(ctx, "PATCH", `/api/admin/messages/${msg.id}`, { json: { status: "new" } });
+  assert.equal(res.status, 200);
+  assert.equal((await body(res)).message.status, "new");
+  assert.equal(ctx.db.messages[0].updated_at, 12345, "no-op does not bump updated_at");
+  assert.equal(auditOf(ctx, "message_status_changed").length, 0);
+  res = await call(ctx, "PATCH", `/api/admin/messages/${msg.id}`, { json: { status: "reviewed" } });
+  assert.equal(res.status, 200);
+  assert.equal(auditOf(ctx, "message_status_changed").length, 1);
+});
+
+test("L1: same-second message status race -> 409, no spurious audit", async () => {
+  const ctx = await makeEnv();
+  const msg = seedMessage(ctx, { status: "new" });
+  const unfreeze = freezeNow(FIXED);
+  try {
+    ctx.db.beforeBatch = (db) => {
+      db.messages[0].status = "reviewed";
+      db.messages[0].updated_at = FIXED;
+    };
+    const res = await call(ctx, "PATCH", `/api/admin/messages/${msg.id}`, { json: { status: "reviewed" } });
+    assert.equal(res.status, 409);
+    assert.equal((await body(res)).error, "conflict");
+  } finally { unfreeze(); }
+  assert.equal(ctx.db.messages[0].status, "reviewed");
+  assert.equal(auditOf(ctx, "message_status_changed").length, 0);
+});
+
+test("L2: concurrent double DELETE -> loser 404 not_found, exactly one audit, never success", async () => {
+  const ctx = await makeEnv();
+  const msg = seedMessage(ctx, { status: "reviewed" });
+  // Faithfully simulate the winning deleter committing first (row gone +
+  // its audit row present) between the loser's prev-read and its batch.
+  ctx.db.beforeBatch = (db) => {
+    db.messages.splice(db.messages.findIndex((m) => m.id === msg.id), 1);
+    db.audit.push({ id: db.nextAuditId++, actor_user_id: 1, action: "message_deleted", target_type: "message", target_id: msg.id, metadata: JSON.stringify({ prev_status: "reviewed" }), created_at: NOW });
+  };
+  const res = await call(ctx, "DELETE", `/api/admin/messages/${msg.id}`);
+  assert.equal(res.status, 404, "loser must not return success");
+  assert.equal((await body(res)).error, "not_found");
+  assert.equal(ctx.db.messages.length, 0);
+  assert.equal(auditOf(ctx, "message_deleted").length, 1, "no duplicate audit from the loser");
+});
+
+test("L1: concurrent media purge loser writes no duplicate audit", async () => {
+  const ctx = await makeEnv();
+  const media = await uploadOk(ctx, jpegBytes(), { filename: "purge-loser.jpg" });
+  assert.equal((await call(ctx, "DELETE", `/api/admin/media/${media.id}`)).status, 200);
+  ctx.db.media.find((m) => m.id === media.id).deleted_at = NOW - 31 * 86400;
+  await grantStepUp(ctx);
+  ctx.db.beforeBatch = (db) => {
+    db.media.splice(db.media.findIndex((m) => m.id === media.id), 1);
+    ctx.r2.objects.delete(media.object_key);
+    db.audit.push({ id: db.nextAuditId++, actor_user_id: 1, action: "media_purged", target_type: "media", target_id: media.id, metadata: "{}", created_at: NOW });
+  };
+  const res = await call(ctx, "POST", `/api/admin/media/${media.id}/purge`);
+  assert.equal(res.status, 409);
+  assert.equal((await body(res)).error, "conflict");
+  assert.equal(auditOf(ctx, "media_purged").length, 1);
+  assert.equal(ctx.r2.objects.size, 0);
+});
+
+test("L4: replace validates upload before consuming step-up (bad file keeps grant)", async () => {
+  const ctx = await makeEnv();
+  const oldMedia = await uploadOk(ctx, jpegBytes(), { filename: "l4-old.jpg" });
+  await setAltOk(ctx, oldMedia.id, "L4 alt");
+  const project = await createProjectOk(ctx, { slug: "l4-proj", title: "L4", cover_media_id: oldMedia.id });
+  assert.equal((await call(ctx, "POST", `/api/admin/projects/${project.id}/publish`)).status, 200);
+  await grantStepUp(ctx);
+  const putsBefore = ctx.r2.puts;
+  const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+  let res = await uploadTo(ctx, `/api/admin/media/${oldMedia.id}/replace`, {
+    parts: [filePart(svg, { filename: "bad.svg", contentType: "image/svg+xml" })],
+  });
+  assert.equal(res.status, 415);
+  assert.equal(ctx.r2.puts, putsBefore, "nothing put for invalid replacement");
+  assert.equal(ctx.db.projects[0].cover_media_id, oldMedia.id);
+  // Grant unconsumed: the valid published replace succeeds with no re-grant.
+  res = await uploadTo(ctx, `/api/admin/media/${oldMedia.id}/replace`, {
+    parts: [filePart(pngBytes(), { filename: "good.png", contentType: "image/png" })],
+  });
+  assert.equal(res.status, 201, `valid replace after refused one failed: ${res.status}`);
+  assert.equal(ctx.db.projects[0].cover_media_id, (await body(res)).media.id);
+});
+
+test("L3: publish racing replace pre-check is caught by the in-batch claim (403, no partial writes)", async () => {
+  const ctx = await makeEnv();
+  const oldMedia = await uploadOk(ctx, jpegBytes(), { filename: "l3-old.jpg" });
+  await setAltOk(ctx, oldMedia.id, "L3 alt");
+  const project = await createProjectOk(ctx, { slug: "l3-proj", title: "L3", cover_media_id: oldMedia.id });
+  // No step-up grant: at pre-check the reference is draft, so none is
+  // required — but the publish lands before the batch executes.
+  ctx.db.beforeBatch = (db) => { db.projects.find((p) => p.id === project.id).status = "published"; };
+  let res = await uploadTo(ctx, `/api/admin/media/${oldMedia.id}/replace`, {
+    parts: [filePart(pngBytes(), { filename: "l3-new.png", contentType: "image/png" })],
+  });
+  assert.equal(res.status, 403, `claim race not caught: ${res.status} ${await res.clone().text()}`);
+  assert.equal((await body(res)).error, "step_up_required");
+  assert.equal(ctx.db.media.length, 1, "no new media row from the denied claim");
+  assert.equal(ctx.db.projects[0].cover_media_id, oldMedia.id, "published reference untouched");
+  assert.equal(ctx.db.media[0].deleted_at, null, "old media not soft-deleted");
+  assert.equal(auditOf(ctx, "media_replaced").length, 0);
+  assert.equal(ctx.r2.objects.size, 1, "put object compensated, only the old object remains");
+  // With a grant, the same replace now legitimately repoints the published ref.
+  await grantStepUp(ctx);
+  res = await uploadTo(ctx, `/api/admin/media/${oldMedia.id}/replace`, {
+    parts: [filePart(pngBytes(), { filename: "l3-new.png", contentType: "image/png" })],
+  });
+  assert.equal(res.status, 201);
+  assert.equal(ctx.db.projects[0].cover_media_id, (await body(res)).media.id);
+});
+
+test("L5: media purge with missing MEDIA binding -> 500 config_error before destructive work, grant kept", async () => {
+  const ctx = await makeEnv();
+  const media = await uploadOk(ctx, jpegBytes(), { filename: "l5-nobind.jpg" });
+  assert.equal((await call(ctx, "DELETE", `/api/admin/media/${media.id}`)).status, 200);
+  ctx.db.media.find((m) => m.id === media.id).deleted_at = NOW - 31 * 86400;
+  await grantStepUp(ctx);
+  const savedMedia = ctx.env.MEDIA;
+  delete ctx.env.MEDIA;
+  let res;
+  try {
+    res = await call(ctx, "POST", `/api/admin/media/${media.id}/purge`);
+  } finally {
+    ctx.env.MEDIA = savedMedia;
+  }
+  assert.equal(res.status, 500);
+  assert.equal((await body(res)).error, "config_error");
+  assert.equal(ctx.db.media.some((m) => m.id === media.id), true, "row survives config refusal");
+  assert.equal(ctx.r2.objects.has(media.object_key), true, "object survives config refusal");
+  assert.equal(auditOf(ctx, "media_purged").length, 0);
+  // Grant not consumed by the refusal: purge now succeeds without re-grant.
+  res = await call(ctx, "POST", `/api/admin/media/${media.id}/purge`);
+  assert.equal(res.status, 200);
+  assert.equal(ctx.db.media.length, 0);
+  assert.equal(ctx.r2.objects.size, 0);
+});
+
+test("L5: media purge reports storage_error (purged:true) when R2 delete fails — never silent 200", async () => {
+  const ctx = await makeEnv();
+  const media = await uploadOk(ctx, jpegBytes(), { filename: "l5-faildel.jpg" });
+  assert.equal((await call(ctx, "DELETE", `/api/admin/media/${media.id}`)).status, 200);
+  ctx.db.media.find((m) => m.id === media.id).deleted_at = NOW - 31 * 86400;
+  await grantStepUp(ctx);
+  ctx.r2.failDelete = true;
+  const res = await call(ctx, "POST", `/api/admin/media/${media.id}/purge`);
+  assert.equal(res.status, 500);
+  const data = await body(res);
+  assert.equal(data.error, "storage_error");
+  assert.equal(data.purged, true, "operator told the DB row is purged but the object orphaned");
+  assert.equal(ctx.db.media.length, 0, "row purged in DB (authoritative)");
+  assert.equal(auditOf(ctx, "media_purged").length, 1);
+  assert.equal(ctx.r2.objects.has(media.object_key), true, "unreachable orphan remains for inventory reconciliation");
+  ctx.r2.failDelete = false;
+  const retry = await call(ctx, "POST", `/api/admin/media/${media.id}/purge`);
+  assert.equal(retry.status, 404, "row already gone on retry");
+});
+
+test("L6: unused=1 pagination is SQL-bounded (COUNT + LIMIT/OFFSET anti-joins, no id scan)", async () => {
+  const ctx = await makeEnv();
+  const names = ["u1.jpg", "u2.jpg", "u3.jpg", "u4.jpg", "u5.jpg", "u6.jpg"];
+  const uploads = [];
+  for (const n of names) uploads.push(await uploadOk(ctx, jpegBytes(), { filename: n }));
+  const [a, b, c, d, e, f] = uploads;
+  await createProjectOk(ctx, { slug: "l6-proj", title: "L6", cover_media_id: f.id, gallery: [e.id] });
+  await createArticleOk(ctx, { cover_media_id: d.id });
+  const mark = ctx.db.statements.length;
+  const page = async (qs) => {
+    const res = await call(ctx, "GET", `/api/admin/media?${qs}`);
+    assert.equal(res.status, 200, qs);
+    return body(res);
+  };
+  let data = await page("unused=1&page=1&pageSize=2");
+  assert.deepEqual(data.media.map((m) => m.id), [c.id, b.id]);
+  assert.equal(data.total, 3);
+  data = await page("unused=1&page=2&pageSize=2");
+  assert.deepEqual(data.media.map((m) => m.id), [a.id]);
+  assert.equal(data.total, 3);
+  data = await page("unused=1&page=3&pageSize=2");
+  assert.deepEqual(data.media, []);
+  assert.equal(data.total, 3);
+
+  const stmts = ctx.db.statements.slice(mark);
+  assert.ok(
+    stmts.some((s) => s.sql.includes("COUNT(*) AS total FROM media") && s.sql.includes("NOT EXISTS (SELECT 1 FROM projects")),
+    "unused total computed in SQL with anti-join",
+  );
+  assert.ok(
+    stmts.some((s) => s.sql.includes("FROM media") && s.sql.includes("NOT EXISTS (SELECT 1 FROM projects") && s.sql.includes("LIMIT ? OFFSET ?")),
+    "unused page query is LIMIT/OFFSET bounded in SQL",
+  );
+  assert.ok(
+    !stmts.some((s) => /^SELECT id FROM media/.test(s.sql)),
+    "no unbounded SELECT id scan remains",
+  );
+});
+
+test("L7: restore-vs-purge races both directions -> deterministic 404/409, no spurious audit", async () => {
+  // Direction 1: purge wins; restore loses to a gone row.
+  {
+    const ctx = await makeEnv();
+    const project = await createProjectOk(ctx, { slug: "l7-purge-wins", title: "L7A" });
+    assert.equal((await call(ctx, "DELETE", `/api/admin/projects/${project.id}`)).status, 200);
+    ctx.db.beforeBatch = (db) => {
+      db.projects.splice(db.projects.findIndex((p) => p.id === project.id), 1);
+      db.audit.push({ id: db.nextAuditId++, actor_user_id: 1, action: "project_purged", target_type: "project", target_id: project.id, metadata: JSON.stringify({ slug: "l7-purge-wins", cover_media_id: null, gallery_media_ids: [] }), created_at: NOW });
+    };
+    const res = await call(ctx, "POST", `/api/admin/projects/${project.id}/restore`);
+    assert.equal(res.status, 404);
+    assert.equal((await body(res)).error, "not_found");
+    assert.equal(auditOf(ctx, "project_restored").length, 0, "no restored audit for a purged row");
+    assert.equal(ctx.db.projects.length, 0);
+  }
+  // Direction 2: concurrent restore wins; our restore loses cleanly.
+  {
+    const ctx = await makeEnv();
+    const project = await createProjectOk(ctx, { slug: "l7-restore-wins", title: "L7B" });
+    assert.equal((await call(ctx, "DELETE", `/api/admin/projects/${project.id}`)).status, 200);
+    ctx.db.beforeBatch = (db) => {
+      const row = db.projects.find((p) => p.id === project.id);
+      row.deleted_at = null;
+      row.status = "draft";
+    };
+    const res = await call(ctx, "POST", `/api/admin/projects/${project.id}/restore`);
+    assert.equal(res.status, 409);
+    assert.equal((await body(res)).error, "not_deleted");
+    assert.equal(auditOf(ctx, "project_restored").length, 0);
+    assert.equal(ctx.db.projects[0].deleted_at, null);
+  }
+  // Direction 3: restore wins; purge loses (article).
+  {
+    const ctx = await makeEnv();
+    const article = await createArticleOk(ctx, { slug: "l7-purge-loses", title: "L7C" });
+    assert.equal((await call(ctx, "DELETE", `/api/admin/articles/${article.id}`)).status, 200);
+    await grantStepUp(ctx);
+    ctx.db.beforeBatch = (db) => {
+      const row = db.articles.find((a) => a.id === article.id);
+      row.deleted_at = null;
+      row.status = "draft";
+    };
+    const res = await call(ctx, "POST", `/api/admin/articles/${article.id}/purge`);
+    assert.equal(res.status, 409);
+    assert.equal((await body(res)).error, "not_soft_deleted");
+    assert.equal(auditOf(ctx, "article_purged").length, 0);
+    assert.equal(ctx.db.articles.some((a) => a.id === article.id), true);
+  }
+});
+
+test("I1: message export carries HSTS on JSON and CSV responses", async () => {
+  const ctx = await makeEnv();
+  seedMessage(ctx);
+  for (const format of ["json", "csv"]) {
+    const res = await call(ctx, "GET", `/api/admin/export?format=${format}`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains", `${format} export HSTS`);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    await res.text();
+  }
+});
+
+test("I2: quoted boundary containing ';' is rejected fail-closed (documented limitation)", async () => {
+  const ctx = await makeEnv();
+  const res = await upload(ctx, {
+    parts: [filePart(jpegBytes())],
+    contentType: 'multipart/form-data; boundary="abc;def"',
+  });
+  assert.equal(res.status, 400);
+  assert.equal((await body(res)).error, "invalid_multipart");
+  assert.equal(ctx.r2.puts, 0);
+  assert.equal(ctx.db.media.length, 0);
+});
+
+test("I3: object-key UUID collision retries once for both upload and replace", async () => {
+  const ctx = await makeEnv();
+  const existing = await uploadOk(ctx, jpegBytes(), { filename: "collision-seed.jpg" });
+  const existingUuid = existing.object_key.slice("media/".length).replace(/\.jpg$/, "");
+  const origRandomUUID = crypto.randomUUID;
+
+  // Upload: first generated key collides with the seed row, retry lands.
+  let calls = 0;
+  crypto.randomUUID = () => { calls += 1; return calls === 1 ? existingUuid : origRandomUUID.call(crypto); };
+  let res;
+  try {
+    res = await upload(ctx, { parts: [filePart(jpegBytes(), { filename: "retry-upload.jpg" })] });
+  } finally {
+    crypto.randomUUID = origRandomUUID;
+  }
+  assert.equal(res.status, 201, `upload collision retry failed: ${res.status}`);
+  assert.ok(calls >= 2, "upload generated a second key");
+  const uploaded = (await body(res)).media;
+  assert.notEqual(uploaded.object_key, existing.object_key);
+
+  // Replace: same one-collision behaviour on the replace path.
+  const project = await createProjectOk(ctx, { slug: "i3-proj", title: "I3", cover_media_id: uploaded.id });
+  const uploadedUuid = uploaded.object_key.slice("media/".length).replace(/\.jpg$/, "");
+  calls = 0;
+  crypto.randomUUID = () => { calls += 1; return calls === 1 ? uploadedUuid : origRandomUUID.call(crypto); };
+  try {
+    res = await uploadTo(ctx, `/api/admin/media/${uploaded.id}/replace`, {
+      parts: [filePart(jpegBytes(), { filename: "retry-replace.jpg" })],
+    });
+  } finally {
+    crypto.randomUUID = origRandomUUID;
+  }
+  assert.equal(res.status, 201, `replace collision retry failed: ${res.status} ${await res.clone().text()}`);
+  assert.ok(calls >= 2, "replace generated a second key");
+  const fresh = (await body(res)).media;
+  assert.equal(ctx.db.projects.find((p) => p.id === project.id).cover_media_id, fresh.id);
+  assert.ok(ctx.db.media.find((m) => m.id === uploaded.id).deleted_at > 0);
+  assert.equal(auditOf(ctx, "media_replaced").length, 1);
 });

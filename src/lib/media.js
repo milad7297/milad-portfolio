@@ -13,7 +13,7 @@
 
 import { ApiError, assertSameOrigin, jsonResponse, readJsonBody } from "./http.js";
 import { consumeStepUp, requireFullSession } from "./auth.js";
-import { cmsAuditStatement, cmsConditionalAuditStatement, commitWithAudit } from "./cms-audit.js";
+import { cmsAuditMarkerTimestamp, cmsAuditStatement, cmsConditionalAuditStatement, commitWithAudit } from "./cms-audit.js";
 import { consumeRateLimit, limitFromEnv } from "./ratelimit.js";
 import { escapeLike, nowSeconds, parsePositiveInt, truncateUtf8 } from "./util.js";
 
@@ -192,6 +192,17 @@ function batchPairApplied(results) {
   return results?.[0]?.meta?.changes === 1 && results?.[1]?.meta?.changes === 1;
 }
 
+// True only when all three statements of a marker batch applied one row:
+// conditional mutation (writes the marker), conditional audit (requires
+// the marker), marker restore (rewrites whole-second updated_at).
+function batchTripleApplied(results) {
+  return (
+    results?.[0]?.meta?.changes === 1 &&
+    results?.[1]?.meta?.changes === 1 &&
+    results?.[2]?.meta?.changes === 1
+  );
+}
+
 async function loadLiveRefs(db) {
   const projects = await db
     .prepare("SELECT cover_media_id, gallery, status FROM projects WHERE deleted_at IS NULL")
@@ -347,6 +358,16 @@ export async function handleListAdminMedia(request, env) {
     where.push("(display_name LIKE ? ESCAPE '\\' OR object_key LIKE ? ESCAPE '\\')");
     binds.push(pattern, pattern);
   }
+  if (url.searchParams.get("unused") === "1") {
+    // Unused = referenced by no live project/article (cover or gallery).
+    // Expressed as correlated NOT EXISTS anti-joins so COUNT and the
+    // LIMIT/OFFSET page query stay fully SQL-bounded (L6): no unbounded
+    // id set is ever materialized in JavaScript, whatever the library size.
+    where.push(
+      "NOT EXISTS (SELECT 1 FROM projects WHERE projects.deleted_at IS NULL AND (projects.cover_media_id = media.id OR EXISTS (SELECT 1 FROM json_each(projects.gallery) je WHERE je.value = media.id)))",
+      "NOT EXISTS (SELECT 1 FROM articles WHERE articles.deleted_at IS NULL AND articles.cover_media_id = media.id)",
+    );
+  }
   const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
   const orderSql = "ORDER BY created_at DESC, id DESC";
 
@@ -355,41 +376,16 @@ export async function handleListAdminMedia(request, env) {
   const { publishedRefs, anyRefs } = computeReferencedBy(await loadLiveRefs(db), nowSeconds());
   const referencedByOf = (id) => (publishedRefs.has(id) ? "published" : anyRefs.has(id) ? "draft" : "none");
 
-  let rows;
-  let total;
-  if (url.searchParams.get("unused") === "1") {
-    // Unused = referenced by no live project/article. Resolve page ids
-    // first (ids only), then fetch just the page's full rows.
-    const { results: idResults } = await db
-      .prepare(`SELECT id FROM media ${whereSql} ${orderSql}`)
-      .bind(...binds)
-      .all();
-    const filteredIds = (idResults || []).map((r) => r.id).filter((id) => !anyRefs.has(id));
-    total = filteredIds.length;
-    const pageIds = filteredIds.slice(offset, offset + pageSize);
-    if (pageIds.length === 0) {
-      rows = [];
-    } else {
-      const placeholders = pageIds.map(() => "?").join(", ");
-      const { results } = await db
-        .prepare(`SELECT ${ADMIN_MEDIA_COLUMNS} FROM media WHERE id IN (${placeholders})${includeDeleted ? "" : " AND deleted_at IS NULL"}`)
-        .bind(...pageIds)
-        .all();
-      const byId = new Map((results || []).map((r) => [r.id, r]));
-      rows = pageIds.map((id) => byId.get(id)).filter(Boolean);
-    }
-  } else {
-    const totalRow = await db
-      .prepare(`SELECT COUNT(*) AS total FROM media ${whereSql}`)
-      .bind(...binds)
-      .first();
-    total = totalRow?.total ?? 0;
-    const { results } = await db
-      .prepare(`SELECT ${ADMIN_MEDIA_COLUMNS} FROM media ${whereSql} ${orderSql} LIMIT ? OFFSET ?`)
-      .bind(...binds, pageSize, offset)
-      .all();
-    rows = results || [];
-  }
+  const totalRow = await db
+    .prepare(`SELECT COUNT(*) AS total FROM media ${whereSql}`)
+    .bind(...binds)
+    .first();
+  const total = totalRow?.total ?? 0;
+  const { results } = await db
+    .prepare(`SELECT ${ADMIN_MEDIA_COLUMNS} FROM media ${whereSql} ${orderSql} LIMIT ? OFFSET ?`)
+    .bind(...binds, pageSize, offset)
+    .all();
+  const rows = results || [];
 
   const media = rows.map((row) => mediaView(row, referencedByOf(row.id)));
   return jsonResponse(200, { media, total, page, pageSize });
@@ -418,6 +414,12 @@ export async function handleGetAdminMediaContent(request, env, params) {
 // ------------------------------------------------------------------- mutations
 
 function parseMultipartGate(request) {
+  // Boundary parsing note (I2, documented limitation — validation is NOT
+  // weakened to accommodate it): the header is split on ";" naively, so a
+  // *quoted* boundary value containing ";" (or embedded '"') is rejected
+  // with 400 invalid_multipart. RFC 2046 boundary characters never include
+  // ";", and browser FormData boundaries are alphanumeric, so conforming
+  // clients are unaffected; anything exotic fails closed before parsing.
   const contentType = request.headers.get("content-type") || "";
   const segments = contentType.split(";");
   if ((segments[0] || "").trim().toLowerCase() !== "multipart/form-data") {
@@ -489,11 +491,19 @@ async function parseValidatedUpload(request) {
   return { bytes, sniffedType, displayName: sanitizeDisplayName(file.name) };
 }
 
+// Returns true only when the object is actually gone. Callers must not
+// report a clean purge success on false (L5): the DB row and audit are
+// already committed at that point (DB-first ordering, see purge), so a
+// failure means an unreachable orphan object remains for bucket-inventory
+// reconciliation — surfaced to the operator as a storage_error, never
+// silently swallowed into a 200.
 async function deletePurgedObject(env, objectKey) {
   try {
     await requireMediaBinding(env).delete(objectKey);
+    return true;
   } catch {
     console.error("event=media_purge_object_delete_failed code=cleanup_failed");
+    return false;
   }
 }
 
@@ -580,88 +590,149 @@ export async function handleReplaceAdminMedia(request, env, params) {
   if (!oldRow || (oldRow.deleted_at !== null && oldRow.deleted_at !== undefined)) {
     throw new ApiError(404, "not_found");
   }
+  // L4: validate the replacement upload completely BEFORE any step-up
+  // decision or consumption. Validation is stateless, so an invalid file
+  // (400/413/415) can now be refused without burning the operator's
+  // single-use step-up grant.
+  const { bytes, sniffedType, displayName } = await parseValidatedUpload(request);
+
   const now = nowSeconds();
   const refsBefore = computeReferencedBy(await loadLiveRefs(db), now);
   const oldReferencedBy = refsBefore.publishedRefs.has(oldId)
     ? "published"
     : refsBefore.anyRefs.has(oldId) ? "draft" : "none";
   // Step-up is required only when published references would be repointed.
+  let stepUpConsumed = false;
   if (refsBefore.publishedRefs.has(oldId)) {
     await consumeStepUp(db, session);
+    stepUpConsumed = true;
   }
-  const { bytes, sniffedType, displayName } = await parseValidatedUpload(request);
+  const marker = cmsAuditMarkerTimestamp(now);
 
-  const objectKey = `media/${crypto.randomUUID()}.${EXT_BY_TYPE[sniffedType]}`;
-  // Prepare the whole batch before the R2 write. Repointing uses
-  // last_insert_rowid() (the new media row inserted first in the batch);
-  // updates do not change it, and the audit row reads it last. The new
-  // row inherits the old alt text/caption so published references keep
-  // their accessibility text across the replacement.
-  const insertStmt = db
-    .prepare(
-      `INSERT INTO media (object_key, display_name, content_type, size_bytes, alt_text, caption, created_at, updated_at, deleted_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-    )
-    .bind(objectKey, displayName, sniffedType, bytes.byteLength, oldRow.alt_text ?? "", oldRow.caption ?? "", now, now);
-  const repointProjectCover = db
-    .prepare("UPDATE projects SET cover_media_id = last_insert_rowid(), updated_at = ? WHERE cover_media_id = ? AND deleted_at IS NULL")
-    .bind(now, oldId);
-  const repointProjectGallery = db
-    .prepare(
-      `UPDATE projects
-       SET gallery = (SELECT json_group_array(CASE WHEN je.value = ? THEN last_insert_rowid() ELSE je.value END) FROM json_each(projects.gallery) je),
-           updated_at = ?
-       WHERE deleted_at IS NULL
-         AND EXISTS (SELECT 1 FROM json_each(projects.gallery) je2 WHERE je2.value = ?)`,
-    )
-    .bind(oldId, now, oldId);
-  const repointArticleCover = db
-    .prepare("UPDATE articles SET cover_media_id = last_insert_rowid(), updated_at = ? WHERE cover_media_id = ? AND deleted_at IS NULL")
-    .bind(now, oldId);
-  const softDeleteOld = db
-    .prepare("UPDATE media SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL")
-    .bind(now, now, oldId);
-  const auditReplace = db
-    .prepare(
-      `INSERT INTO cms_audit_log (actor_user_id, action, target_type, target_id, metadata, created_at)
-       VALUES (?, 'media_replaced', 'media', last_insert_rowid(), '{"old_id":' || ? || ',"new_id":' || last_insert_rowid() || '}', ?)`,
-    )
-    .bind(session.user_id, oldId, now);
+  // L3 design (see audit-remediation report): the pre-check above is an
+  // advisory fast path only; authorization is re-decided ATOMICALLY inside
+  // the batch by the claim statement (statement 0). The claim succeeds
+  // (changes = 1) only if, at batch-execution time, either step-up was
+  // consumed for this request or no published reference to the old media
+  // exists. Every later statement is guarded on the claim marker (the new
+  // row is inserted only if the marker is present, repoints only touch
+  // rows while the marker stands, the old row is soft-deleted only from
+  // the marked state, and the audit row is inserted only if the old row
+  // ended soft-deleted in this batch). A publish that commits between the
+  // advisory pre-check and the batch therefore makes the claim change zero
+  // rows, every guarded statement changes zero rows, and the handler maps
+  // the outcome to 403 step_up_required with the just-put object
+  // compensated — no partial writes, and no reliance on error-driven
+  // rollback (zero-change statements, not failed statements). A publish
+  // committing after the batch is the ordinary draft relationship: the
+  // references were repointed while draft, exactly as a pre-step-up
+  // replacement of draft-referenced media is already authorized to do.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const objectKey = `media/${crypto.randomUUID()}.${EXT_BY_TYPE[sniffedType]}`;
+    const claimStmt = db
+      .prepare(
+        `UPDATE media SET updated_at = ?
+         WHERE id = ? AND deleted_at IS NULL AND alt_text = ? AND caption = ?
+           AND (? = 1 OR (${PROJECT_PUBLISHED_GUARD_SQL} AND ${ARTICLE_PUBLISHED_GUARD_SQL}))`,
+      )
+      .bind(
+        marker, oldId, oldRow.alt_text ?? "", oldRow.caption ?? "",
+        stepUpConsumed ? 1 : 0, oldId, oldId, now, oldId,
+      );
+    // Conditional insert: runs only while the claim marker stands, so a
+    // denied claim creates no media row. last_insert_rowid() remains the
+    // new row for the guarded repoints/audit when it does insert.
+    const insertStmt = db
+      .prepare(
+        `INSERT INTO media (object_key, display_name, content_type, size_bytes, alt_text, caption, created_at, updated_at, deleted_at)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL
+         WHERE EXISTS (SELECT 1 FROM media WHERE id = ? AND updated_at = ? AND deleted_at IS NULL)`,
+      )
+      .bind(objectKey, displayName, sniffedType, bytes.byteLength, oldRow.alt_text ?? "", oldRow.caption ?? "", now, now, oldId, marker);
+    const repointProjectCover = db
+      .prepare(
+        "UPDATE projects SET cover_media_id = last_insert_rowid(), updated_at = ? WHERE cover_media_id = ? AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM media WHERE id = ? AND updated_at = ? AND deleted_at IS NULL)",
+      )
+      .bind(now, oldId, oldId, marker);
+    const repointProjectGallery = db
+      .prepare(
+        `UPDATE projects
+         SET gallery = (SELECT json_group_array(CASE WHEN je.value = ? THEN last_insert_rowid() ELSE je.value END) FROM json_each(projects.gallery) je),
+             updated_at = ?
+         WHERE deleted_at IS NULL
+           AND EXISTS (SELECT 1 FROM json_each(projects.gallery) je2 WHERE je2.value = ?)
+           AND EXISTS (SELECT 1 FROM media WHERE id = ? AND updated_at = ? AND deleted_at IS NULL)`,
+      )
+      .bind(oldId, now, oldId, oldId, marker);
+    const repointArticleCover = db
+      .prepare(
+        "UPDATE articles SET cover_media_id = last_insert_rowid(), updated_at = ? WHERE cover_media_id = ? AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM media WHERE id = ? AND updated_at = ? AND deleted_at IS NULL)",
+      )
+      .bind(now, oldId, oldId, marker);
+    const softDeleteOld = db
+      .prepare(
+        "UPDATE media SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL AND updated_at = ?",
+      )
+      .bind(now, now, oldId, marker);
+    const auditReplace = db
+      .prepare(
+        `INSERT INTO cms_audit_log (actor_user_id, action, target_type, target_id, metadata, created_at)
+         SELECT ?, 'media_replaced', 'media', last_insert_rowid(), '{"old_id":' || ? || ',"new_id":' || last_insert_rowid() || '}', ?
+         WHERE EXISTS (SELECT 1 FROM media WHERE id = ? AND deleted_at = ?)`,
+      )
+      .bind(session.user_id, oldId, now, oldId, now);
 
-  try {
-    await media.put(objectKey, bytes, { httpMetadata: { contentType: sniffedType } });
-  } catch {
-    throw new ApiError(500, "storage_error");
+    try {
+      await media.put(objectKey, bytes, { httpMetadata: { contentType: sniffedType } });
+    } catch {
+      throw new ApiError(500, "storage_error");
+    }
+    let results;
+    try {
+      results = await db.batch([claimStmt, insertStmt, repointProjectCover, repointProjectGallery, repointArticleCover, softDeleteOld, auditReplace]);
+    } catch (error) {
+      await compensatePut(media, objectKey);
+      // I3: same object-key-collision retry as upload (one fresh key).
+      if (attempt === 0 && isSlugStyleUniqueError(error, "object_key")) continue;
+      throw error;
+    }
+    if (results?.[0]?.meta?.changes !== 1) {
+      // Claim denied at commit time: guarded statements changed nothing.
+      await compensatePut(media, objectKey);
+      const current = await getMediaRow(db, oldId);
+      if (!current || (current.deleted_at !== null && current.deleted_at !== undefined)) {
+        throw new ApiError(404, "not_found");
+      }
+      const refsNow = computeReferencedBy(await loadLiveRefs(db), nowSeconds());
+      if (refsNow.publishedRefs.has(oldId) && !stepUpConsumed) {
+        throw new ApiError(403, "step_up_required");
+      }
+      throw new ApiError(409, "conflict");
+    }
+    const createdId = results?.[1]?.meta?.last_row_id;
+    let row = null;
+    try {
+      row = createdId ? await getMediaRow(db, createdId) : null;
+    } catch {
+      row = null;
+    }
+    if (!row) {
+      row = {
+        id: createdId ?? null,
+        object_key: objectKey,
+        display_name: displayName,
+        content_type: sniffedType,
+        size_bytes: bytes.byteLength,
+        alt_text: oldRow.alt_text ?? "",
+        caption: oldRow.caption ?? "",
+        created_at: now,
+        updated_at: now,
+        deleted_at: null,
+      };
+    }
+    return jsonResponse(201, { media: mediaView(row, oldReferencedBy), replaced_media_id: oldId });
   }
-  let results;
-  try {
-    results = await db.batch([insertStmt, repointProjectCover, repointProjectGallery, repointArticleCover, softDeleteOld, auditReplace]);
-  } catch (error) {
-    await compensatePut(media, objectKey);
-    throw error;
-  }
-  const createdId = results?.[0]?.meta?.last_row_id;
-  let row = null;
-  try {
-    row = createdId ? await getMediaRow(db, createdId) : null;
-  } catch {
-    row = null;
-  }
-  if (!row) {
-    row = {
-      id: createdId ?? null,
-      object_key: objectKey,
-      display_name: displayName,
-      content_type: sniffedType,
-      size_bytes: bytes.byteLength,
-      alt_text: oldRow.alt_text ?? "",
-      caption: oldRow.caption ?? "",
-      created_at: now,
-      updated_at: now,
-      deleted_at: null,
-    };
-  }
-  return jsonResponse(201, { media: mediaView(row, oldReferencedBy), replaced_media_id: oldId });
+  throw new ApiError(500, "storage_error");
 }
 
 const MEDIA_PATCH_ORDER = ["alt_text", "caption", "display_name"];
@@ -704,16 +775,27 @@ export async function handlePatchAdminMedia(request, env, params) {
     throw new ApiError(400, "media_alt_required");
   }
 
+  // L1/I4: the UPDATE writes a per-batch fractional updated_at marker and
+  // carries compare-and-swap predicates on every pre-read field value, so
+  // (a) a concurrent writer that already applied identical values in the
+  // same second cannot satisfy this update, and cannot satisfy the audit
+  // either (it never wrote this request's marker), and (b) stale merged
+  // values can never overwrite a concurrent metadata change — the loser
+  // gets a deterministic 409 instead. The third statement restores
+  // whole-second updated_at, guarded by the marker.
+  const marker = cmsAuditMarkerTimestamp(now);
   const stmt = db
     .prepare(
       `UPDATE media SET alt_text = ?, caption = ?, display_name = ?, updated_at = ?
        WHERE id = ? AND deleted_at IS NULL AND updated_at = ?
-         AND (? <> '' OR (${PROJECT_PUBLISHED_GUARD_SQL} AND ${ARTICLE_PUBLISHED_GUARD_SQL}))`,
+         AND (? <> '' OR (${PROJECT_PUBLISHED_GUARD_SQL} AND ${ARTICLE_PUBLISHED_GUARD_SQL}))
+         AND alt_text = ? AND caption = ? AND display_name = ?`,
     )
     .bind(
-      merged.alt_text, merged.caption, merged.display_name, now,
+      merged.alt_text, merged.caption, merged.display_name, marker,
       id, row.updated_at,
       merged.alt_text, id, id, now, id,
+      row.alt_text, row.caption, row.display_name,
     );
   const audit = cmsConditionalAuditStatement(db, {
     actorUserId: session.user_id,
@@ -723,10 +805,13 @@ export async function handlePatchAdminMedia(request, env, params) {
     metadata: { fields: provided },
     conditionSql:
       "EXISTS (SELECT 1 FROM media WHERE id = ? AND updated_at = ? AND alt_text = ? AND caption = ? AND display_name = ? AND deleted_at IS NULL)",
-    conditionBinds: [id, now, merged.alt_text, merged.caption, merged.display_name],
+    conditionBinds: [id, marker, merged.alt_text, merged.caption, merged.display_name],
   });
-  const results = await commitWithAudit(db, stmt, audit);
-  if (!batchPairApplied(results)) {
+  const restoreMarker = db
+    .prepare("UPDATE media SET updated_at = ? WHERE id = ? AND updated_at = ? AND deleted_at IS NULL")
+    .bind(now, id, marker);
+  const results = await commitWithAudit(db, stmt, audit, restoreMarker);
+  if (!batchTripleApplied(results)) {
     const current = await getMediaRow(db, id);
     if (!current || (current.deleted_at !== null && current.deleted_at !== undefined)) {
       throw new ApiError(404, "not_found");
@@ -765,23 +850,31 @@ export async function handleSoftDeleteAdminMedia(request, env, params) {
 
   // The published-reference guard lives inside the UPDATE itself (F2), so
   // a concurrent publish cannot slip between check and write unnoticed.
+  // L1: the UPDATE writes a per-batch updated_at marker; the audit requires
+  // that exact marker (a same-second concurrent deleter wrote whole-second
+  // updated_at, never this marker), and the third statement restores
+  // whole-second updated_at guarded by the marker.
+  const marker = cmsAuditMarkerTimestamp(now);
   const stmt = db
     .prepare(
       `UPDATE media SET deleted_at = ?, updated_at = ?
        WHERE id = ? AND deleted_at IS NULL AND ${PROJECT_PUBLISHED_GUARD_SQL} AND ${ARTICLE_PUBLISHED_GUARD_SQL}`,
     )
-    .bind(now, now, id, id, id, now, id);
+    .bind(now, marker, id, id, id, now, id);
   const audit = cmsConditionalAuditStatement(db, {
     actorUserId: session.user_id,
     action: "media_soft_deleted",
     targetType: "media",
     targetId: id,
     metadata: {},
-    conditionSql: "EXISTS (SELECT 1 FROM media WHERE id = ? AND deleted_at = ?)",
-    conditionBinds: [id, now],
+    conditionSql: "EXISTS (SELECT 1 FROM media WHERE id = ? AND deleted_at = ? AND updated_at = ?)",
+    conditionBinds: [id, now, marker],
   });
-  const results = await commitWithAudit(db, stmt, audit);
-  if (!batchPairApplied(results)) {
+  const restoreMarker = db
+    .prepare("UPDATE media SET updated_at = ? WHERE id = ? AND updated_at = ? AND deleted_at = ?")
+    .bind(now, id, marker, now);
+  const results = await commitWithAudit(db, stmt, audit, restoreMarker);
+  if (!batchTripleApplied(results)) {
     const current = await getMediaRow(db, id);
     if (!current || (current.deleted_at !== null && current.deleted_at !== undefined)) {
       throw new ApiError(404, "not_found");
@@ -804,12 +897,19 @@ export async function handleRestoreAdminMedia(request, env, params) {
   if (now - row.deleted_at >= SOFT_DELETE_GRACE_SECONDS) {
     throw new ApiError(409, "restore_window_expired");
   }
+  // L1: marker discrimination as in PATCH/soft-delete, plus an exact
+  // deleted_at compare-and-swap on the observed soft-delete timestamp so
+  // a row that was restored and re-deleted in between (even in the same
+  // second, if the timestamp differs) cannot be restored under stale
+  // assumptions. The audit requires this batch's marker; the third
+  // statement restores whole-second updated_at guarded by the marker.
+  const marker = cmsAuditMarkerTimestamp(now);
   const stmt = db
     .prepare(
       `UPDATE media SET deleted_at = NULL, updated_at = ?
-       WHERE id = ? AND deleted_at IS NOT NULL AND deleted_at > ?`,
+       WHERE id = ? AND deleted_at IS NOT NULL AND deleted_at > ? AND deleted_at = ?`,
     )
-    .bind(now, id, now - SOFT_DELETE_GRACE_SECONDS);
+    .bind(marker, id, now - SOFT_DELETE_GRACE_SECONDS, row.deleted_at);
   const audit = cmsConditionalAuditStatement(db, {
     actorUserId: session.user_id,
     action: "media_restored",
@@ -817,10 +917,13 @@ export async function handleRestoreAdminMedia(request, env, params) {
     targetId: id,
     metadata: {},
     conditionSql: "EXISTS (SELECT 1 FROM media WHERE id = ? AND deleted_at IS NULL AND updated_at = ?)",
-    conditionBinds: [id, now],
+    conditionBinds: [id, marker],
   });
-  const results = await commitWithAudit(db, stmt, audit);
-  if (!batchPairApplied(results)) {
+  const restoreMarker = db
+    .prepare("UPDATE media SET updated_at = ? WHERE id = ? AND updated_at = ? AND deleted_at IS NULL")
+    .bind(now, id, marker);
+  const results = await commitWithAudit(db, stmt, audit, restoreMarker);
+  if (!batchTripleApplied(results)) {
     const current = await getMediaRow(db, id);
     if (!current) throw new ApiError(404, "not_found");
     if (current.deleted_at === null || current.deleted_at === undefined) throw new ApiError(409, "not_deleted");
@@ -862,14 +965,24 @@ export async function handlePurgeAdminMedia(request, env, params) {
   if (refsBefore.anyRefs.has(id)) {
     throw new ApiError(409, "media_in_use", { references: refsBefore.anyRefs.get(id) });
   }
+  // L5: detect a missing MEDIA binding BEFORE consuming step-up or doing
+  // any destructive work, so a configuration error can neither burn the
+  // single-use grant nor strand a purged row pointing at an undeletable
+  // object. The row and object both survive a refusal here.
+  requireMediaBinding(env);
   await consumeStepUp(db, session);
 
   // DB batch first: if the conditional delete/audit does not apply (race),
   // the row and its object both survive untouched. Only after the row is
-  // gone is the object deleted, best-effort: a failed delete leaves an
-  // unreachable orphan (no row => no id/public path to it), which bucket
-  // inventory reconciliation cleans up. The reverse order would strand a
-  // live row pointing at a deleted object on any lost race.
+  // gone is the object deleted. The reverse order would strand a live row
+  // pointing at a deleted object on any lost race. If the object delete
+  // then fails, the row/audit stay purged (DB is authoritative) and the
+  // object becomes an unreachable orphan — no row means no id or public
+  // path to it — reported as storage_error with purged:true for bucket
+  // inventory reconciliation, never as a silent 200 (L5). The audit
+  // condition additionally requires no prior media_purged audit for this
+  // id: ids are never reused, so a concurrent loser's "row gone" match
+  // cannot duplicate the winner's audit (L1 delete discrimination).
   const stmt = db
     .prepare("DELETE FROM media WHERE id = ? AND deleted_at IS NOT NULL AND deleted_at <= ?")
     .bind(id, now - SOFT_DELETE_GRACE_SECONDS);
@@ -879,14 +992,17 @@ export async function handlePurgeAdminMedia(request, env, params) {
     targetType: "media",
     targetId: id,
     metadata: {},
-    conditionSql: "NOT EXISTS (SELECT 1 FROM media WHERE id = ?)",
-    conditionBinds: [id],
+    conditionSql:
+      "NOT EXISTS (SELECT 1 FROM media WHERE id = ?) AND NOT EXISTS (SELECT 1 FROM cms_audit_log WHERE action = 'media_purged' AND target_type = 'media' AND target_id = ?)",
+    conditionBinds: [id, id],
   });
   const results = await commitWithAudit(db, stmt, audit);
   if (!batchPairApplied(results)) {
     const current = await getMediaRow(db, id);
     if (!current && results?.[1]?.meta?.changes === 1) {
-      await deletePurgedObject(env, row.object_key);
+      if (!(await deletePurgedObject(env, row.object_key))) {
+        throw new ApiError(500, "storage_error", { purged: true });
+      }
       return jsonResponse(200, { ok: true });
     }
     if (!current) throw new ApiError(409, "conflict");
@@ -896,6 +1012,8 @@ export async function handlePurgeAdminMedia(request, env, params) {
     if (refsNow.anyRefs.has(id)) throw new ApiError(409, "media_in_use", { references: refsNow.anyRefs.get(id) });
     throw new ApiError(409, "conflict");
   }
-  await deletePurgedObject(env, row.object_key);
+  if (!(await deletePurgedObject(env, row.object_key))) {
+    throw new ApiError(500, "storage_error", { purged: true });
+  }
   return jsonResponse(200, { ok: true });
 }

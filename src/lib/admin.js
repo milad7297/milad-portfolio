@@ -7,7 +7,7 @@
 
 import { requireFullSession, validateCsrf } from "./auth.js";
 import { ApiError, assertSameOrigin, jsonResponse, readJsonBody } from "./http.js";
-import { cmsAuditStatement, cmsConditionalAuditStatement, commitWithAudit } from "./cms-audit.js";
+import { cmsAuditMarkerTimestamp, cmsAuditStatement, cmsConditionalAuditStatement, commitWithAudit } from "./cms-audit.js";
 import { MESSAGE_STATUSES } from "./validation.js";
 import { escapeLike, nowSeconds, parsePositiveInt, truncateUtf8 } from "./util.js";
 
@@ -27,6 +27,18 @@ const PUBLIC_COLUMNS = "id, name, email, topic, message, status, created_at, upd
 function batchPairApplied(results) {
   return results?.[0]?.meta?.changes === 1 && results?.[1]?.meta?.changes === 1;
 }
+
+// True only when all three statements of a marker batch applied one row
+// (conditional mutation, marker-conditional audit, marker restore).
+function batchTripleApplied(results) {
+  return (
+    results?.[0]?.meta?.changes === 1 &&
+    results?.[1]?.meta?.changes === 1 &&
+    results?.[2]?.meta?.changes === 1
+  );
+}
+
+const HSTS_VALUE = "max-age=31536000; includeSubDomains";
 
 export async function handleListMessages(request, env) {
   const db = requireDb(env);
@@ -99,10 +111,20 @@ export async function handlePatchMessage(request, env, params) {
   const prev = await db.prepare(`SELECT ${PUBLIC_COLUMNS} FROM messages WHERE id = ?`).bind(id).first();
   if (!prev) throw new ApiError(404, "not_found");
 
+  // I4: a no-op status update (requested == current) changes nothing and
+  // writes no audit event — the stored row is returned as-is.
+  if (body.status === prev.status) {
+    return jsonResponse(200, { message: prev });
+  }
+
   const now = nowSeconds();
+  // L1: per-batch updated_at marker discrimination (see cms-audit.js), so
+  // a same-second concurrent writer setting the same status cannot make
+  // this loser's audit fire; the third statement restores whole seconds.
+  const marker = cmsAuditMarkerTimestamp(now);
   const stmt = db
     .prepare("UPDATE messages SET status = ?, updated_at = ? WHERE id = ? AND status = ?")
-    .bind(body.status, now, id, prev.status);
+    .bind(body.status, marker, id, prev.status);
   const audit = cmsConditionalAuditStatement(db, {
     actorUserId: session.user_id,
     action: "message_status_changed",
@@ -110,10 +132,13 @@ export async function handlePatchMessage(request, env, params) {
     targetId: id,
     metadata: { from: prev.status, to: body.status },
     conditionSql: "EXISTS (SELECT 1 FROM messages WHERE id = ? AND status = ? AND updated_at = ?)",
-    conditionBinds: [id, body.status, now],
+    conditionBinds: [id, body.status, marker],
   });
-  const results = await commitWithAudit(db, stmt, audit);
-  if (!batchPairApplied(results)) {
+  const restoreMarker = db
+    .prepare("UPDATE messages SET updated_at = ? WHERE id = ? AND updated_at = ?")
+    .bind(now, id, marker);
+  const results = await commitWithAudit(db, stmt, audit, restoreMarker);
+  if (!batchTripleApplied(results)) {
     const current = await db.prepare("SELECT id FROM messages WHERE id = ?").bind(id).first();
     if (!current) throw new ApiError(404, "not_found");
     throw new ApiError(409, "conflict");
@@ -142,14 +167,21 @@ export async function handleDeleteMessage(request, env, params) {
     targetType: "message",
     targetId: id,
     metadata: { prev_status: prev.status },
-    conditionSql: "NOT EXISTS (SELECT 1 FROM messages WHERE id = ?)",
-    conditionBinds: [id],
+    // L2: row gone AND no prior message_deleted audit for this
+    // (never-reused) id. Exactly one concurrent deleter — the winner,
+    // whose DELETE applied — can satisfy both; the loser inserts no
+    // audit and reloads to a deterministic 404 below, never a false 200.
+    conditionSql:
+      "NOT EXISTS (SELECT 1 FROM messages WHERE id = ?) AND NOT EXISTS (SELECT 1 FROM cms_audit_log WHERE action = 'message_deleted' AND target_type = 'message' AND target_id = ?)",
+    conditionBinds: [id, id],
   });
   const results = await commitWithAudit(db, stmt, audit);
   if (!batchPairApplied(results)) {
+    // L2: only the winner (DELETE + audit both applied) may return 200.
+    // A loser whose DELETE changed zero rows reloads to a deterministic
+    // 404 when the row is gone — never a success.
     const current = await db.prepare("SELECT id FROM messages WHERE id = ?").bind(id).first();
-    if (!current && results?.[1]?.meta?.changes === 1) return jsonResponse(200, { ok: true });
-    if (!current) throw new ApiError(409, "conflict");
+    if (!current) throw new ApiError(404, "not_found");
     throw new ApiError(409, "conflict");
   }
   return jsonResponse(200, { ok: true });
@@ -200,6 +232,8 @@ export async function handleExportMessages(request, env) {
       "cache-control": "no-store",
       "x-content-type-options": "nosniff",
       "referrer-policy": "no-referrer",
+      // I1: same HSTS policy as jsonResponse() (this raw Response bypasses it).
+      "strict-transport-security": HSTS_VALUE,
     };
   } else {
     const header = ["id", "created_at", "name", "email", "topic", "status", "message"].map(csvCell).join(",");
@@ -213,6 +247,8 @@ export async function handleExportMessages(request, env) {
       "cache-control": "no-store",
       "x-content-type-options": "nosniff",
       "referrer-policy": "no-referrer",
+      // I1: same HSTS policy as jsonResponse() (this raw Response bypasses it).
+      "strict-transport-security": HSTS_VALUE,
     };
     if (truncated) headers["x-export-truncated"] = "true";
   }
