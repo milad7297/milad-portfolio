@@ -72,7 +72,7 @@ async function makeAdminUi(fetchHandler) {
     console,
     document: documentStub,
     fetch: async (path, opts = {}) => {
-      const entry = { path: String(path), method: opts.method || "GET" };
+      const entry = { path: String(path), method: opts.method || "GET", body: opts.body ?? null };
       requests.push(entry);
       return fetchHandler(entry);
     },
@@ -237,4 +237,171 @@ test("L9: successful media metadata save + failed refresh keeps the saved messag
 
   assert.equal(ui.el("mediaOk").textContent, "Media metadata saved.");
   assert.match(ui.el("mediaError").textContent, /saved, but refreshing this panel failed/);
+});
+
+// ------------------------------------------------------------ complete-remediation UI regressions
+
+function findAll(el, pred, out = []) {
+  if (!el || typeof el !== "object") return out;
+  if (pred(el)) out.push(el);
+  for (const child of el.children || []) findAll(child, pred, out);
+  return out;
+}
+
+function click(el) {
+  const fns = el.listeners?.click || [];
+  return Promise.all(fns.map((fn) => fn()));
+}
+
+test("site-content save sends the loaded version token and adopts the returned version", async () => {
+  const entry = { key: "hero_heading", group: "Hero", maxLength: 160, multiline: false, value: "Old heading", updated_at: 111 };
+  const ui = await makeAdminUi(({ path, method }) => {
+    const init = defaultInitRoutes({ path });
+    if (init) return init;
+    if (method === "GET" && path === "/api/admin/site-content") return jsonResponse(200, { entries: [entry], languages: ["en"] });
+    if (method === "PATCH" && path === "/api/admin/site-content/hero_heading") return jsonResponse(200, { entry: { ...entry, updated_at: 222 } });
+    return jsonResponse(404, { error: "not_found" });
+  });
+
+  await ui.sandbox.loadSiteContent();
+  const saveBtn = findAll(ui.el("siteContentList"), (e) => e.tagName === "BUTTON" && e.textContent === "Save")[0];
+  assert.ok(saveBtn, "save button rendered");
+  const control = findAll(ui.el("siteContentList"), (e) => e.tagName === "INPUT" || e.tagName === "TEXTAREA")[0];
+  control.value = "Edited heading";
+  await click(saveBtn);
+
+  const patches = ui.requests.filter((r) => r.method === "PATCH");
+  assert.equal(patches.length, 1);
+  const firstBody = JSON.parse(patches[0].body);
+  assert.equal(firstBody.expected_updated_at, 111, "first save carries the loaded version");
+  assert.equal(firstBody.value, "Edited heading");
+
+  control.value = "Edited again";
+  await click(saveBtn);
+  const secondBody = JSON.parse(ui.requests.filter((r) => r.method === "PATCH")[1].body);
+  assert.equal(secondBody.expected_updated_at, 222, "second save carries the version returned by the first");
+  assert.equal(saveBtn.disabled, false, "button re-enabled after save");
+});
+
+test("successful panel reload clears a stale panel error", async () => {
+  let projectsDown = true;
+  const ui = await makeAdminUi(({ path, method }) => {
+    const init = defaultInitRoutes({ path });
+    if (init) return init;
+    if (method === "GET" && path.startsWith("/api/admin/projects")) {
+      return projectsDown ? jsonResponse(500, { error: "internal_error" }) : jsonResponse(200, { projects: [], total: 0, page: 1, pageSize: 25 });
+    }
+    if (method === "GET" && path.startsWith("/api/admin/articles")) return jsonResponse(200, { articles: [], total: 0, page: 1, pageSize: 25 });
+    if (method === "GET" && path.startsWith("/api/admin/media")) return jsonResponse(200, { media: [], total: 0, page: 1, pageSize: 25 });
+    if (method === "GET" && path.startsWith("/api/admin/site-content")) return jsonResponse(200, { entries: [], languages: ["en"] });
+    if (method === "GET" && path.startsWith("/api/admin/audit-log")) return jsonResponse(200, { auditLog: [], total: 0, page: 1, pageSize: 25 });
+    return jsonResponse(404, { error: "not_found" });
+  });
+
+  await ui.sandbox.loadCmsPanels();
+  assert.match(ui.el("projError").textContent, /Could not load projects/);
+  assert.equal(ui.el("projError").hidden, false);
+
+  projectsDown = false;
+  await ui.sandbox.loadProjects(true);
+  assert.equal(ui.el("projError").textContent, "", "stale error cleared by successful reload");
+  assert.equal(ui.el("projError").hidden, true);
+});
+
+test("duplicate-submit guard: concurrent saveProject calls issue exactly one PATCH", async () => {
+  let resolvePatch;
+  const ui = await makeAdminUi(({ path, method }) => {
+    const init = defaultInitRoutes({ path });
+    if (init) return init;
+    if (method === "PATCH" && path === "/api/admin/projects/5") {
+      return new Promise((resolve) => { resolvePatch = () => resolve(jsonResponse(200, { project: { id: 5 } })); });
+    }
+    if (method === "GET" && path.startsWith("/api/admin/projects?")) return jsonResponse(200, { projects: [], total: 0, page: 1, pageSize: 25 });
+    if (method === "GET" && path === "/api/admin/projects/5") {
+      return jsonResponse(200, { project: { id: 5, slug: "demo", title: "Demo", status: "draft", technologies: [], links: [], gallery_ids: [], cover_media_id: null, sort_order: 0 } });
+    }
+    return jsonResponse(404, { error: "not_found" });
+  });
+
+  ui.evalIn("cmsState.projects.editingId = 5");
+  ui.el("pSlug").value = "demo";
+  ui.el("pTitle").value = "Demo";
+  const first = ui.sandbox.saveProject();
+  const second = ui.sandbox.saveProject();
+  // Let both calls run to their first await point.
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(ui.el("saveProjectBtn").disabled, true, "editor buttons disabled while saving");
+  resolvePatch();
+  await Promise.all([first, second]);
+
+  assert.equal(ui.requests.filter((r) => r.method === "PATCH").length, 1, "exactly one PATCH issued");
+  assert.equal(ui.el("saveProjectBtn").disabled, false, "editor buttons re-enabled after save");
+});
+
+test("media purge partial completion (purged:true) is reported as partial and surfaces orphans", async () => {
+  const ui = await makeAdminUi(({ path, method }) => {
+    const init = defaultInitRoutes({ path });
+    if (init) return init;
+    if (method === "POST" && path === "/api/admin/media/7/purge") return jsonResponse(500, { error: "storage_error", purged: true });
+    if (method === "GET" && path.startsWith("/api/admin/media?")) return jsonResponse(200, { media: [], total: 0, page: 1, pageSize: 25 });
+    if (method === "GET" && path === "/api/admin/media/orphans") {
+      return jsonResponse(200, { orphans: [{ key: "media/orphan-purge.jpg", size_bytes: 42, uploaded_at: null }], scanned: 1, truncated: false, cursor: null });
+    }
+    return jsonResponse(404, { error: "not_found" });
+  });
+
+  ui.evalIn("cmsState.media.selectedId = 7");
+  ui.el("mediaDetail").hidden = false;
+  await ui.sandbox.mediaTransition("purge");
+
+  assert.match(ui.el("mediaOk").textContent, /stored file could not be deleted/, "partial purge communicated honestly");
+  assert.doesNotMatch(ui.el("mediaOk").textContent, /purged permanently\./, "not reported as clean success");
+  assert.equal(ui.evalIn("cmsState.media.selectedId"), null, "selection cleared");
+  assert.equal(ui.el("mediaDetail").hidden, true, "detail closed");
+  assert.ok(ui.requests.some((r) => r.method === "GET" && r.path === "/api/admin/media/orphans"), "orphans listed after partial purge");
+  assert.match(ui.el("orphansList").textContent, /media\/orphan-purge\.jpg/, "leftover object key visible");
+});
+
+test("orphan delete: confirms, sends object_key, then reloads the listing", async () => {
+  let deleted = false;
+  const ui = await makeAdminUi(({ path, method }) => {
+    const init = defaultInitRoutes({ path });
+    if (init) return init;
+    if (method === "GET" && path === "/api/admin/media/orphans") {
+      return jsonResponse(200, deleted
+        ? { orphans: [], scanned: 0, truncated: false, cursor: null }
+        : { orphans: [{ key: "media/lonely.jpg", size_bytes: 7, uploaded_at: null }], scanned: 1, truncated: false, cursor: null });
+    }
+    if (method === "DELETE" && path === "/api/admin/media/orphans") { deleted = true; return jsonResponse(200, { ok: true }); }
+    return jsonResponse(404, { error: "not_found" });
+  });
+
+  await ui.sandbox.loadOrphans(true);
+  assert.match(ui.el("orphansList").textContent, /media\/lonely\.jpg/);
+  const delBtn = findAll(ui.el("orphansList"), (e) => e.tagName === "BUTTON")[0];
+  assert.ok(delBtn, "delete button rendered");
+  await click(delBtn);
+
+  const delReq = ui.requests.find((r) => r.method === "DELETE");
+  assert.ok(delReq, "DELETE issued");
+  assert.equal(JSON.parse(delReq.body).object_key, "media/lonely.jpg");
+  assert.match(ui.el("mediaOk").textContent, /Orphaned file deleted\./);
+  assert.match(ui.el("orphansList").textContent, /No orphaned files found/, "listing refreshed after delete");
+});
+
+test("stale media selection: 404 on open closes the detail and refreshes the list", async () => {
+  const ui = await makeAdminUi(({ path, method }) => {
+    const init = defaultInitRoutes({ path });
+    if (init) return init;
+    if (method === "GET" && path === "/api/admin/media/7") return jsonResponse(404, { error: "not_found" });
+    if (method === "GET" && path.startsWith("/api/admin/media?")) return jsonResponse(200, { media: [], total: 0, page: 1, pageSize: 25 });
+    return jsonResponse(404, { error: "not_found" });
+  });
+
+  ui.el("mediaDetail").hidden = false;
+  await ui.sandbox.openMediaDetail(7);
+  assert.equal(ui.evalIn("cmsState.media.selectedId"), null, "stale selection cleared");
+  assert.equal(ui.el("mediaDetail").hidden, true, "stale detail closed, not left editable");
+  assert.match(ui.el("mediaError").textContent, /no longer exists/);
+  assert.ok(ui.requests.some((r) => r.method === "GET" && r.path.startsWith("/api/admin/media?")), "list refreshed");
 });

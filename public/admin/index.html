@@ -310,6 +310,13 @@
         </div>
         <p class="muted small" id="mediaMeta"></p>
       </div>
+      <h3>Orphaned files</h3>
+      <p class="muted small">Stored files with no media record (for example after a purge whose file delete failed). Deleting one requires passkey confirmation and re-checks that no record references it.</p>
+      <div class="toolbar">
+        <button class="btn" id="orphansLoadBtn" type="button">Load orphaned files</button>
+        <span class="muted small" id="orphansState"></span>
+      </div>
+      <div id="orphansList"></div>
     </div>
 
     <div class="panel" id="siteContentPanel">

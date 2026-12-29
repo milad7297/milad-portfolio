@@ -191,9 +191,28 @@ async function enterDashboard(authResponse) {
   rememberAuth(authResponse);
   $("detailPanel").hidden = true;
   state.selectedId = null;
+  // Fresh sign-in: drop any stale editor state from a previous session in
+  // this tab so panels never reopen onto another session's records.
+  cmsState.projects.editingId = null;
+  cmsState.projects.busy = false;
+  cmsState.articles.editingId = null;
+  cmsState.articles.busy = false;
+  cmsState.media.selectedId = null;
+  cmsState.media.busy = false;
+  $("projectEditor").hidden = true;
+  $("articleEditor").hidden = true;
+  $("mediaDetail").hidden = true;
   showSection("dashboard");
-  await loadMessages(true);
-  await loadCredentials();
+  try {
+    await loadMessages(true);
+  } catch (error) {
+    setError($("dashError"), friendlyError(error, "Could not load messages."));
+  }
+  try {
+    await loadCredentials();
+  } catch (error) {
+    setError($("dashError"), friendlyError(error, "Could not load passkeys."));
+  }
   // L9: CMS panels load in the background (loadCmsPanels surfaces its own
   // per-panel errors). A slow/hung CMS fetch must not block the dashboard,
   // Messages, or Security panels from painting.
@@ -206,6 +225,9 @@ function resetToLogin(message) {
   state.recoveryCsrfToken = null;
   state.lastAuth = null;
   state.selectedId = null;
+  cmsState.projects.busy = false;
+  cmsState.articles.busy = false;
+  cmsState.media.busy = false;
   showSection("loginSection");
   $("logoutBtn").hidden = true;
   if (message) setError($("loginError"), message);
@@ -282,6 +304,7 @@ async function loadMessages(resetPage = false) {
     }
   }
 
+  setError($("dashError"), null);
   $("pageInfo").textContent = `Page ${state.page} — ${state.total} message${state.total === 1 ? "" : "s"}`;
   $("prevPageBtn").disabled = state.page <= 1;
   $("nextPageBtn").disabled = state.page * state.pageSize >= state.total;
@@ -298,6 +321,7 @@ async function loadDetail(id) {
   $("dStatusText").textContent = message.status;
   $("dMessage").textContent = message.message;
   $("dStatusSelect").value = message.status;
+  setError($("dashError"), null);
   $("detailPanel").hidden = false;
   $("detailPanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
@@ -321,8 +345,16 @@ async function loadCredentials() {
     button.type = "button";
     button.className = "btn btn-danger";
     button.textContent = "Revoke";
-    button.addEventListener("click", () => {
-      revokeCredential(credential.id).catch((error) => setError($("dashError"), friendlyError(error)));
+    button.addEventListener("click", async () => {
+      if (button.disabled) return;
+      setBusy(button, true);
+      try {
+        await revokeCredential(credential.id);
+      } catch (error) {
+        setError($("dashError"), friendlyError(error));
+      } finally {
+        setBusy(button, false);
+      }
     });
     item.append(text, button);
     list.append(item);
@@ -365,9 +397,9 @@ async function downloadExport(format) {
 // Destructive step-up operations retry once after ensureStepUp().
 
 const cmsState = {
-  projects: { page: 1, pageSize: 25, total: 0, editingId: null },
-  articles: { page: 1, pageSize: 25, total: 0, editingId: null },
-  media: { page: 1, pageSize: 25, total: 0, selectedId: null },
+  projects: { page: 1, pageSize: 25, total: 0, editingId: null, busy: false },
+  articles: { page: 1, pageSize: 25, total: 0, editingId: null, busy: false },
+  media: { page: 1, pageSize: 25, total: 0, selectedId: null, busy: false },
   audit: { page: 1, pageSize: 25, total: 0 },
 };
 
@@ -400,6 +432,12 @@ function cmsErrorText(error, fallback) {
   if (code === "purge_not_eligible") return "Media can only be purged 30 days after soft-deletion.";
   if (code === "restore_window_expired") return "The 30-day restore window has expired; only a purge remains possible.";
   if (code === "slug_taken") return "That slug is already in use (including by deleted items). Choose another slug.";
+  if (code === "storage_error" && error?.payload?.purged === true) return "The media record was purged, but its stored file could not be deleted. Reconcile the leftover file under Orphaned files below.";
+  if (code === "storage_error") return "The storage operation failed. No change was confirmed — check the media panel and try again.";
+  if (code === "media_still_referenced") return "A media record now references this file, so it was not deleted.";
+  if (code === "orphan_not_found") return "That orphaned file is already gone.";
+  if (code === "invalid_object_key") return "That file identifier is not valid.";
+  if (code === "not_found") return "This item no longer exists (it may have been deleted or purged elsewhere). Review the refreshed list.";
   if (code === "not_soft_deleted") return "This item must be soft-deleted before it can be purged.";
   if (code === "not_deleted") return "This item is not deleted.";
   if (code === "conflict") return "Someone changed this item at the same time. It was reloaded — review and try again.";
@@ -435,6 +473,22 @@ async function refreshAfterMutation(errorElementId, refresh) {
 function setBusy(button, busy) {
   if (!button) return;
   button.disabled = busy;
+}
+
+// Duplicate-submission guard: while a mutation is in flight, every action
+// button of that editor is disabled and the panel busy flag rejects
+// re-entry, so a double-click (or Enter mashing) cannot fire the same
+// mutation twice. Buttons keep their hidden/shown state — only disabled
+// flips, and it is always restored in a finally block.
+const PROJECT_ACTION_BTNS = ["saveProjectBtn", "publishProjectBtn", "unpublishProjectBtn", "archiveProjectBtn", "restoreProjectBtn", "deleteProjectBtn", "purgeProjectBtn"];
+const ARTICLE_ACTION_BTNS = ["saveArticleBtn", "previewArticleBtn", "publishArticleBtn", "unpublishArticleBtn", "archiveArticleBtn", "restoreArticleBtn", "deleteArticleBtn", "purgeArticleBtn"];
+const MEDIA_ACTION_BTNS = ["saveMediaBtn", "replaceMediaBtn", "softDeleteMediaBtn", "restoreMediaBtn", "purgeMediaBtn", "mediaUploadBtn"];
+
+function setButtonsBusy(ids, busy) {
+  for (const id of ids) {
+    const el = $(id);
+    if (el) el.disabled = busy;
+  }
 }
 
 function parseListText(text) {
@@ -547,6 +601,8 @@ async function loadProjects(resetPage = false) {
       list.append(item);
     }
   }
+  // A successful reload clears any stale panel error from an earlier failure.
+  setError($("projError"), null);
   $("projPageInfo").textContent = `Page ${st.page} — ${st.total} project${st.total === 1 ? "" : "s"}`;
   $("projPrevBtn").disabled = st.page <= 1;
   $("projNextBtn").disabled = st.page * st.pageSize >= st.total;
@@ -603,8 +659,23 @@ async function openProjectEditor(id) {
   cmsState.projects.editingId = id;
   let project = null;
   if (id) {
-    const data = await api(`/api/admin/projects/${id}`);
-    project = data.project;
+    try {
+      const data = await api(`/api/admin/projects/${id}`);
+      project = data.project;
+    } catch (error) {
+      // Stale selection: the record was purged/deleted elsewhere since the
+      // list was rendered. Close the editor instead of leaving stale form
+      // values editable, and refresh the list so the panel shows reality.
+      if (error?.status === 404) {
+        cmsState.projects.editingId = null;
+        $("projectEditor").hidden = true;
+        setError($("projError"), "This project no longer exists (it may have been purged elsewhere). The list was refreshed.");
+        await loadProjects().catch(() => {});
+        setError($("projError"), "This project no longer exists (it may have been purged elsewhere). The list was refreshed.");
+        return;
+      }
+      throw error;
+    }
   }
   fillProjectForm(project);
   refreshProjectButtons(project);
@@ -615,56 +686,89 @@ async function openProjectEditor(id) {
 }
 
 async function saveProject() {
-  const id = cmsState.projects.editingId;
+  const st = cmsState.projects;
+  if (st.busy) return;
+  const id = st.editingId;
   setError($("projectFormError"), null);
   cmsShowOk("projOk", "");
   const body = readProjectForm();
+  st.busy = true;
+  setButtonsBusy(PROJECT_ACTION_BTNS, true);
   try {
     if (id) {
       await cmsMutate(`/api/admin/projects/${id}`, "PATCH", body);
       cmsShowOk("projOk", "Project saved.");
     } else {
       const data = await cmsMutate("/api/admin/projects", "POST", body);
-      cmsState.projects.editingId = data.project.id;
+      st.editingId = data.project.id;
       cmsShowOk("projOk", "Project created as a draft.");
     }
+    // L9: the save above succeeded; a failed reload is not a failed save.
+    // (Inside the busy window so the refresh itself cannot be raced by a
+    // duplicate submit.)
+    await refreshAfterMutation("projectFormError", async () => {
+      await loadProjects();
+      await openProjectEditor(st.editingId);
+    });
   } catch (error) {
+    // A 409 means another editor changed this record first: reload the
+    // editor from the server so the form shows current values (the
+    // conflict message tells the operator to review before re-saving),
+    // instead of leaving stale values that can only conflict again.
+    if (error?.status === 409 && id) {
+      await openProjectEditor(id).catch(() => {});
+    }
     cmsShowError("projectFormError", error, "Could not save the project.");
     return;
+  } finally {
+    st.busy = false;
+    setButtonsBusy(PROJECT_ACTION_BTNS, false);
   }
-  // L9: the save above succeeded; a failed reload is not a failed save.
-  await refreshAfterMutation("projectFormError", async () => {
-    await loadProjects();
-    await openProjectEditor(cmsState.projects.editingId);
-  });
 }
 
 async function projectTransition(action) {
-  const id = cmsState.projects.editingId;
+  const st = cmsState.projects;
+  if (st.busy) return;
+  const id = st.editingId;
   if (!id) return;
+  // Busy from before the confirm dialog: a second click while confirming
+  // must not stack a duplicate mutation behind it.
+  st.busy = true;
+  setButtonsBusy(PROJECT_ACTION_BTNS, true);
   setError($("projectFormError"), null);
   cmsShowOk("projOk", "");
   try {
     if (action === "delete") {
       if (!window.confirm("Soft-delete this project? It can be restored later.")) return;
       await cmsMutate(`/api/admin/projects/${id}`, "DELETE", {});
+      cmsShowOk("projOk", "Project soft-deleted. It can be restored later.");
     } else if (action === "purge") {
       if (!window.confirm("Permanently purge this project? This cannot be undone. Media files are not deleted.")) return;
       await withStepUpRetry(() => cmsMutate(`/api/admin/projects/${id}/purge`, "POST", {}));
-      cmsState.projects.editingId = null;
+      st.editingId = null;
       $("projectEditor").hidden = true;
       cmsShowOk("projOk", "Project purged permanently.");
     } else {
       await cmsMutate(`/api/admin/projects/${id}/${action}`, "POST", {});
+      cmsShowOk("projOk", "Project updated.");
     }
+    // After a purge the editor is closed: report a refresh failure in the
+    // panel error, not in the (hidden) editor form error.
+    const refreshErrorId = st.editingId ? "projectFormError" : "projError";
+    await refreshAfterMutation(refreshErrorId, async () => {
+      await loadProjects();
+      if (st.editingId) await openProjectEditor(st.editingId);
+    });
   } catch (error) {
+    if (error?.status === 409 && id) {
+      await openProjectEditor(id).catch(() => {});
+    }
     cmsShowError("projectFormError", error, "Action failed.");
     return;
+  } finally {
+    st.busy = false;
+    setButtonsBusy(PROJECT_ACTION_BTNS, false);
   }
-  await refreshAfterMutation("projectFormError", async () => {
-    await loadProjects();
-    if (cmsState.projects.editingId) await openProjectEditor(cmsState.projects.editingId);
-  });
 }
 
 // ------------------------------ articles ------------------------------
@@ -707,6 +811,7 @@ async function loadArticles(resetPage = false) {
       list.append(item);
     }
   }
+  setError($("artError"), null);
   $("artPageInfo").textContent = `Page ${st.page} — ${st.total} article${st.total === 1 ? "" : "s"}`;
   $("artPrevBtn").disabled = st.page <= 1;
   $("artNextBtn").disabled = st.page * st.pageSize >= st.total;
@@ -764,8 +869,20 @@ async function openArticleEditor(id) {
   cmsState.articles.editingId = id;
   let article = null;
   if (id) {
-    const data = await api(`/api/admin/articles/${id}`);
-    article = data.article;
+    try {
+      const data = await api(`/api/admin/articles/${id}`);
+      article = data.article;
+    } catch (error) {
+      if (error?.status === 404) {
+        cmsState.articles.editingId = null;
+        $("articleEditor").hidden = true;
+        setError($("artError"), "This article no longer exists (it may have been purged elsewhere). The list was refreshed.");
+        await loadArticles().catch(() => {});
+        setError($("artError"), "This article no longer exists (it may have been purged elsewhere). The list was refreshed.");
+        return;
+      }
+      throw error;
+    }
   }
   fillArticleForm(article);
   refreshArticleButtons(article);
@@ -777,34 +894,48 @@ async function openArticleEditor(id) {
 }
 
 async function saveArticle() {
-  const id = cmsState.articles.editingId;
+  const st = cmsState.articles;
+  if (st.busy) return;
+  const id = st.editingId;
   setError($("articleFormError"), null);
   cmsShowOk("artOk", "");
   const body = readArticleForm();
   if (id && $("aPublishedAt").disabled) delete body.published_at;
+  st.busy = true;
+  setButtonsBusy(ARTICLE_ACTION_BTNS, true);
   try {
     if (id) {
       await cmsMutate(`/api/admin/articles/${id}`, "PATCH", body);
       cmsShowOk("artOk", "Article saved.");
     } else {
       const data = await cmsMutate("/api/admin/articles", "POST", body);
-      cmsState.articles.editingId = data.article.id;
+      st.editingId = data.article.id;
       cmsShowOk("artOk", "Article created as a draft.");
     }
+    await refreshAfterMutation("articleFormError", async () => {
+      await loadArticles();
+      await openArticleEditor(st.editingId);
+    });
   } catch (error) {
+    if (error?.status === 409 && id) {
+      await openArticleEditor(id).catch(() => {});
+    }
     cmsShowError("articleFormError", error, "Could not save the article.");
     return;
+  } finally {
+    st.busy = false;
+    setButtonsBusy(ARTICLE_ACTION_BTNS, false);
   }
-  await refreshAfterMutation("articleFormError", async () => {
-    await loadArticles();
-    await openArticleEditor(cmsState.articles.editingId);
-  });
 }
 
 async function previewArticle() {
-  const id = cmsState.articles.editingId;
+  const st = cmsState.articles;
+  if (st.busy) return;
+  const id = st.editingId;
   if (!id) return;
   setError($("articleFormError"), null);
+  st.busy = true;
+  setButtonsBusy(ARTICLE_ACTION_BTNS, true);
   try {
     const data = await cmsMutate(`/api/admin/articles/${id}/preview`, "POST", {});
     const box = $("articlePreviewBody");
@@ -821,35 +952,51 @@ async function previewArticle() {
     $("articlePreview").hidden = false;
   } catch (error) {
     cmsShowError("articleFormError", error, "Preview failed.");
+  } finally {
+    st.busy = false;
+    setButtonsBusy(ARTICLE_ACTION_BTNS, false);
   }
 }
 
 async function articleTransition(action) {
-  const id = cmsState.articles.editingId;
+  const st = cmsState.articles;
+  if (st.busy) return;
+  const id = st.editingId;
   if (!id) return;
+  st.busy = true;
+  setButtonsBusy(ARTICLE_ACTION_BTNS, true);
   setError($("articleFormError"), null);
   cmsShowOk("artOk", "");
   try {
     if (action === "delete") {
       if (!window.confirm("Soft-delete this article? It can be restored later.")) return;
       await cmsMutate(`/api/admin/articles/${id}`, "DELETE", {});
+      cmsShowOk("artOk", "Article soft-deleted. It can be restored later.");
     } else if (action === "purge") {
       if (!window.confirm("Permanently purge this article? This cannot be undone.")) return;
       await withStepUpRetry(() => cmsMutate(`/api/admin/articles/${id}/purge`, "POST", {}));
-      cmsState.articles.editingId = null;
+      st.editingId = null;
       $("articleEditor").hidden = true;
       cmsShowOk("artOk", "Article purged permanently.");
     } else {
       await cmsMutate(`/api/admin/articles/${id}/${action}`, "POST", {});
+      cmsShowOk("artOk", "Article updated.");
     }
+    const refreshErrorId = st.editingId ? "articleFormError" : "artError";
+    await refreshAfterMutation(refreshErrorId, async () => {
+      await loadArticles();
+      if (st.editingId) await openArticleEditor(st.editingId);
+    });
   } catch (error) {
+    if (error?.status === 409 && id) {
+      await openArticleEditor(id).catch(() => {});
+    }
     cmsShowError("articleFormError", error, "Action failed.");
     return;
+  } finally {
+    st.busy = false;
+    setButtonsBusy(ARTICLE_ACTION_BTNS, false);
   }
-  await refreshAfterMutation("articleFormError", async () => {
-    await loadArticles();
-    if (cmsState.articles.editingId) await openArticleEditor(cmsState.articles.editingId);
-  });
 }
 
 // ------------------------------ media ------------------------------
@@ -900,6 +1047,7 @@ async function loadMedia(resetPage = false) {
       list.append(item);
     }
   }
+  setError($("mediaError"), null);
   $("mediaPageInfo").textContent = `Page ${st.page} — ${st.total} item${st.total === 1 ? "" : "s"}`;
   $("mediaPrevBtn").disabled = st.page <= 1;
   $("mediaNextBtn").disabled = st.page * st.pageSize >= st.total;
@@ -930,8 +1078,21 @@ async function openMediaDetail(id) {
   setError($("mediaError"), null);
   cmsShowOk("mediaOk", "");
   cmsState.media.selectedId = id;
-  const data = await api(`/api/admin/media/${id}`);
-  const media = data.media;
+  let media;
+  try {
+    const data = await api(`/api/admin/media/${id}`);
+    media = data.media;
+  } catch (error) {
+    if (error?.status === 404) {
+      cmsState.media.selectedId = null;
+      $("mediaDetail").hidden = true;
+      setError($("mediaError"), "This media item no longer exists (it may have been purged elsewhere). The list was refreshed.");
+      await loadMedia().catch(() => {});
+      setError($("mediaError"), "This media item no longer exists (it may have been purged elsewhere). The list was refreshed.");
+      return;
+    }
+    throw error;
+  }
   $("mAlt").value = media.alt_text || "";
   $("mCaption").value = media.caption || "";
   $("mDisplayName").value = media.display_name || "";
@@ -944,10 +1105,14 @@ async function openMediaDetail(id) {
 }
 
 async function saveMediaMeta() {
-  const id = cmsState.media.selectedId;
+  const st = cmsState.media;
+  if (st.busy) return;
+  const id = st.selectedId;
   if (!id) return;
   setError($("mediaError"), null);
   cmsShowOk("mediaOk", "");
+  st.busy = true;
+  setButtonsBusy(MEDIA_ACTION_BTNS, true);
   try {
     await cmsMutate(`/api/admin/media/${id}`, "PATCH", {
       alt_text: $("mAlt").value.trim(),
@@ -955,14 +1120,20 @@ async function saveMediaMeta() {
       display_name: $("mDisplayName").value.trim(),
     });
     cmsShowOk("mediaOk", "Media metadata saved.");
+    await refreshAfterMutation("mediaError", async () => {
+      await loadMedia();
+      await openMediaDetail(id);
+    });
   } catch (error) {
+    if (error?.status === 409) {
+      await openMediaDetail(id).catch(() => {});
+    }
     cmsShowError("mediaError", error, "Could not save media metadata.");
     return;
+  } finally {
+    st.busy = false;
+    setButtonsBusy(MEDIA_ACTION_BTNS, false);
   }
-  await refreshAfterMutation("mediaError", async () => {
-    await loadMedia();
-    await openMediaDetail(id);
-  });
 }
 
 async function sendMediaFile(path, file) {
@@ -986,12 +1157,15 @@ async function sendMediaFile(path, file) {
 }
 
 async function uploadMedia() {
+  const st = cmsState.media;
+  if (st.busy) return;
   const input = $("mediaFile");
   const file = input.files && input.files[0];
   if (!file) { setError($("mediaError"), "Choose an image file first (JPEG, PNG, or WebP, up to 10 MB)."); return; }
   setError($("mediaError"), null);
   cmsShowOk("mediaOk", "");
   const btn = $("mediaUploadBtn");
+  st.busy = true;
   setBusy(btn, true);
   $("mediaUploadState").textContent = "Uploading\u2026";
   let uploaded = false;
@@ -1000,29 +1174,30 @@ async function uploadMedia() {
     input.value = "";
     cmsShowOk("mediaOk", "Uploaded.");
     uploaded = true;
+    await refreshAfterMutation("mediaError", () => loadMedia(true));
   } catch (error) {
     cmsShowError("mediaError", error, "Upload failed. Only JPEG, PNG, or WebP up to 10 MB are accepted.");
   } finally {
     setBusy(btn, false);
     $("mediaUploadState").textContent = "";
-  }
-  if (uploaded) {
-    await refreshAfterMutation("mediaError", () => loadMedia(true));
+    st.busy = false;
   }
 }
 
 async function replaceMedia() {
-  const id = cmsState.media.selectedId;
+  const st = cmsState.media;
+  if (st.busy) return;
+  const id = st.selectedId;
   const input = $("mediaReplaceFile");
   const file = input.files && input.files[0];
   if (!id || !file) { setError($("mediaError"), "Choose a replacement image first."); return; }
-  if (!window.confirm("Replace this media everywhere it is referenced? The old file is soft-deleted and the new file takes its place.")) return;
-  setError($("mediaError"), null);
-  cmsShowOk("mediaOk", "");
-  const btn = $("replaceMediaBtn");
-  setBusy(btn, true);
+  st.busy = true;
+  setButtonsBusy(MEDIA_ACTION_BTNS, true);
   let replaced = false;
   try {
+    if (!window.confirm("Replace this media everywhere it is referenced? The old file is soft-deleted and the new file takes its place.")) return;
+    setError($("mediaError"), null);
+    cmsShowOk("mediaOk", "");
     const data = await withStepUpRetry(() => sendMediaFile(`/api/admin/media/${id}/replace`, file));
     input.value = "";
     cmsShowOk("mediaOk", "Media replaced. References now point at the new file.");
@@ -1030,48 +1205,153 @@ async function replaceMedia() {
     // the superseded (now soft-deleted) one.
     const newId = data?.media?.id;
     if (Number.isSafeInteger(newId) && newId > 0) {
-      cmsState.media.selectedId = newId;
+      st.selectedId = newId;
+    } else {
+      // Unexpected response shape: do not reopen the superseded record.
+      st.selectedId = null;
+      $("mediaDetail").hidden = true;
     }
     replaced = true;
+    await refreshAfterMutation("mediaError", async () => {
+      await loadMedia();
+      if (st.selectedId) await openMediaDetail(st.selectedId);
+    });
   } catch (error) {
     cmsShowError("mediaError", error, "Replace failed.");
   } finally {
-    setBusy(btn, false);
-  }
-  if (replaced) {
-    await refreshAfterMutation("mediaError", async () => {
-      await loadMedia();
-      await openMediaDetail(cmsState.media.selectedId);
-    });
+    st.busy = false;
+    setButtonsBusy(MEDIA_ACTION_BTNS, false);
   }
 }
 
 async function mediaTransition(action) {
-  const id = cmsState.media.selectedId;
+  const st = cmsState.media;
+  if (st.busy) return;
+  const id = st.selectedId;
   if (!id) return;
+  st.busy = true;
+  setButtonsBusy(MEDIA_ACTION_BTNS, true);
   setError($("mediaError"), null);
   cmsShowOk("mediaOk", "");
+  let partialPurge = false;
   try {
     if (action === "delete") {
       if (!window.confirm("Soft-delete this media? It can be restored within 30 days.")) return;
       await cmsMutate(`/api/admin/media/${id}`, "DELETE", {});
+      cmsShowOk("mediaOk", "Media soft-deleted. It can be restored within 30 days.");
     } else if (action === "restore") {
       await cmsMutate(`/api/admin/media/${id}/restore`, "POST", {});
+      cmsShowOk("mediaOk", "Media restored.");
     } else if (action === "purge") {
       if (!window.confirm("Permanently purge this media and delete its stored file? This cannot be undone.")) return;
-      await withStepUpRetry(() => cmsMutate(`/api/admin/media/${id}/purge`, "POST", {}));
-      cmsState.media.selectedId = null;
+      try {
+        await withStepUpRetry(() => cmsMutate(`/api/admin/media/${id}/purge`, "POST", {}));
+      } catch (error) {
+        // Partial completion (L5): the record purge committed but deleting
+        // the stored object failed (500 storage_error with purged:true).
+        // Report it as exactly that — never as a clean success or a total
+        // failure — and surface the leftover object for reconciliation.
+        if (error?.payload?.error === "storage_error" && error?.payload?.purged === true) {
+          partialPurge = true;
+        } else {
+          throw error;
+        }
+      }
+      st.selectedId = null;
       $("mediaDetail").hidden = true;
-      cmsShowOk("mediaOk", "Media purged permanently.");
+      cmsShowOk(
+        "mediaOk",
+        partialPurge
+          ? "Media record purged, but its stored file could not be deleted. The leftover file is listed under Orphaned files below."
+          : "Media purged permanently.",
+      );
+    }
+    await refreshAfterMutation("mediaError", async () => {
+      await loadMedia();
+      if (st.selectedId) await openMediaDetail(st.selectedId);
+    });
+    if (partialPurge) {
+      await loadOrphans(true).catch(() => {});
     }
   } catch (error) {
     cmsShowError("mediaError", error, "Action failed.");
     return;
+  } finally {
+    st.busy = false;
+    setButtonsBusy(MEDIA_ACTION_BTNS, false);
   }
-  await refreshAfterMutation("mediaError", async () => {
-    await loadMedia();
-    if (cmsState.media.selectedId) await openMediaDetail(cmsState.media.selectedId);
-  });
+}
+
+// ------------------------------ orphaned files ------------------------------
+// Stored objects with no media row (e.g. a purge whose R2 delete failed
+// after the DB commit). Listing is read-only and paged by cursor; deleting
+// one confirms first, requires step-up (retry-once), and the server
+// re-verifies no media row references the key immediately before deleting.
+let orphansCursor = null;
+
+async function loadOrphans(reset = false) {
+  if (reset) orphansCursor = null;
+  const params = new URLSearchParams();
+  if (orphansCursor) params.set("cursor", orphansCursor);
+  const query = params.toString();
+  const data = await api(`/api/admin/media/orphans${query ? `?${query}` : ""}`);
+  const list = $("orphansList");
+  if (reset) list.replaceChildren();
+  const orphans = data.orphans || [];
+  if (reset && orphans.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "No orphaned files found in the scanned set.";
+    list.append(empty);
+  }
+  for (const orphan of orphans) {
+    const item = document.createElement("div");
+    item.className = "msg-item";
+    const title = document.createElement("span");
+    title.className = "msg-title";
+    title.textContent = orphan.key;
+    const meta = document.createElement("span");
+    meta.className = "msg-meta";
+    const bits = [];
+    if (orphan.size_bytes !== null && orphan.size_bytes !== undefined) bits.push(formatBytes(orphan.size_bytes));
+    if (orphan.uploaded_at) bits.push(`uploaded ${orphan.uploaded_at}`);
+    meta.textContent = bits.join(" · ");
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn btn-danger";
+    delBtn.textContent = "Delete file";
+    delBtn.addEventListener("click", () => deleteOrphan(orphan.key, delBtn));
+    item.append(title, meta, delBtn);
+    list.append(item);
+  }
+  orphansCursor = data.truncated ? data.cursor : null;
+  $("orphansState").textContent =
+    `Scanned ${data.scanned ?? 0} stored file${data.scanned === 1 ? "" : "s"}` +
+    (data.truncated ? " — more remain, load again for the next page." : ".");
+  const loadBtn = $("orphansLoadBtn");
+  if (loadBtn) loadBtn.textContent = orphansCursor ? "Load more orphaned files" : "Load orphaned files";
+  setError($("mediaError"), null);
+}
+
+async function deleteOrphan(objectKey, button) {
+  if (button && button.disabled) return;
+  if (!window.confirm(`Delete orphaned file ${objectKey}? This cannot be undone.`)) return;
+  setBusy(button, true);
+  try {
+    await withStepUpRetry(() => cmsMutate("/api/admin/media/orphans", "DELETE", { object_key: objectKey }));
+  } catch (error) {
+    if (error?.status === 404) {
+      // Already gone (deleted elsewhere): refresh the listing quietly.
+      await loadOrphans(true).catch(() => {});
+      cmsShowOk("mediaOk", "That orphaned file was already gone. The list was refreshed.");
+    } else {
+      setError($("mediaError"), cmsErrorText(error, "Could not delete the orphaned file."));
+      setBusy(button, false);
+    }
+    return;
+  }
+  cmsShowOk("mediaOk", "Orphaned file deleted.");
+  await loadOrphans(true).catch(() => {});
 }
 
 // ------------------------------ site content ------------------------------
@@ -1085,6 +1365,7 @@ async function loadSiteContent() {
     empty.className = "muted";
     empty.textContent = "No editable site content keys are registered.";
     box.append(empty);
+    setError($("siteError"), null);
     return;
   }
   let lastGroup = null;
@@ -1099,7 +1380,10 @@ async function loadSiteContent() {
     wrap.className = "site-entry";
     const label = document.createElement("label");
     label.className = "field";
-    label.textContent = `${entry.key} (max ${entry.maxLength} chars${entry.updated_at ? `, updated ${formatDate(entry.updated_at)}` : ", not set"})`;
+    const labelText = document.createElement("span");
+    const versionText = () =>
+      `${entry.key} (max ${entry.maxLength} chars${entry.updated_at ? `, updated ${formatDate(entry.updated_at)}` : ", not set"})`;
+    labelText.textContent = versionText();
     let control;
     if (entry.multiline) {
       control = document.createElement("textarea");
@@ -1111,7 +1395,7 @@ async function loadSiteContent() {
     control.value = entry.value || "";
     control.maxLength = entry.maxLength;
     control.setAttribute("aria-label", entry.key);
-    label.append(control);
+    label.append(labelText, control);
     const row = document.createElement("div");
     row.className = "toolbar";
     const saveBtn = document.createElement("button");
@@ -1121,24 +1405,38 @@ async function loadSiteContent() {
     const status = document.createElement("span");
     status.className = "muted small";
     saveBtn.addEventListener("click", async () => {
+      if (saveBtn.disabled) return;
       setBusy(saveBtn, true);
+      setBusy(control, true);
       status.textContent = "";
       try {
-        await cmsMutate(`/api/admin/site-content/${encodeURIComponent(entry.key)}`, "PATCH", {
+        // Conditional save: send the version this panel loaded. A stale
+        // editor (someone else saved first) gets a 409 instead of silently
+        // overwriting — then the panel reloads with current values.
+        const data = await cmsMutate(`/api/admin/site-content/${encodeURIComponent(entry.key)}`, "PATCH", {
           value: control.value,
           lang: "en",
+          expected_updated_at: entry.updated_at ?? null,
         });
+        entry.updated_at = data?.entry?.updated_at ?? entry.updated_at;
+        labelText.textContent = versionText();
         status.textContent = "Saved.";
       } catch (error) {
         status.textContent = cmsErrorText(error, "Save failed.");
+        if (error?.status === 409) {
+          await loadSiteContent().catch(() => {});
+          setError($("siteError"), "This entry was changed elsewhere, so the panel was reloaded with the latest values. Review and save again if needed.");
+        }
       } finally {
         setBusy(saveBtn, false);
+        setBusy(control, false);
       }
     });
     row.append(saveBtn, status);
     wrap.append(label, row);
     box.append(wrap);
   }
+  setError($("siteError"), null);
 }
 
 // ------------------------------ audit log ------------------------------
@@ -1181,6 +1479,7 @@ async function loadAudit(resetPage = false) {
       list.append(item);
     }
   }
+  setError($("auditError"), null);
   $("auditPageInfo").textContent = `Page ${st.page} — ${st.total} event${st.total === 1 ? "" : "s"}`;
   $("auditPrevBtn").disabled = st.page <= 1;
   $("auditNextBtn").disabled = st.page * st.pageSize >= st.total;
@@ -1197,7 +1496,7 @@ function wireCms() {
   $("projPrevBtn").addEventListener("click", () => { if (cmsState.projects.page > 1) { cmsState.projects.page -= 1; loadProjects().catch(onError("projError")); } });
   $("projNextBtn").addEventListener("click", () => { cmsState.projects.page += 1; loadProjects().catch(onError("projError")); });
   $("newProjectBtn").addEventListener("click", () => openProjectEditor(null).catch(onError("projError")));
-  $("cancelProjectBtn").addEventListener("click", () => { $("projectEditor").hidden = true; cmsState.projects.editingId = null; });
+  $("cancelProjectBtn").addEventListener("click", () => { if (cmsState.projects.busy) return; $("projectEditor").hidden = true; cmsState.projects.editingId = null; });
   $("saveProjectBtn").addEventListener("click", () => saveProject());
   $("publishProjectBtn").addEventListener("click", () => projectTransition("publish"));
   $("unpublishProjectBtn").addEventListener("click", () => projectTransition("unpublish"));
@@ -1213,7 +1512,7 @@ function wireCms() {
   $("artPrevBtn").addEventListener("click", () => { if (cmsState.articles.page > 1) { cmsState.articles.page -= 1; loadArticles().catch(onError("artError")); } });
   $("artNextBtn").addEventListener("click", () => { cmsState.articles.page += 1; loadArticles().catch(onError("artError")); });
   $("newArticleBtn").addEventListener("click", () => openArticleEditor(null).catch(onError("artError")));
-  $("cancelArticleBtn").addEventListener("click", () => { $("articleEditor").hidden = true; cmsState.articles.editingId = null; });
+  $("cancelArticleBtn").addEventListener("click", () => { if (cmsState.articles.busy) return; $("articleEditor").hidden = true; cmsState.articles.editingId = null; });
   $("saveArticleBtn").addEventListener("click", () => saveArticle());
   $("previewArticleBtn").addEventListener("click", () => previewArticle());
   $("publishArticleBtn").addEventListener("click", () => articleTransition("publish"));
@@ -1236,6 +1535,18 @@ function wireCms() {
   $("softDeleteMediaBtn").addEventListener("click", () => mediaTransition("delete"));
   $("restoreMediaBtn").addEventListener("click", () => mediaTransition("restore"));
   $("purgeMediaBtn").addEventListener("click", () => mediaTransition("purge"));
+  $("orphansLoadBtn").addEventListener("click", async () => {
+    const btn = $("orphansLoadBtn");
+    if (btn.disabled) return;
+    setBusy(btn, true);
+    try {
+      await loadOrphans(!orphansCursor);
+    } catch (error) {
+      cmsShowError("mediaError", error, "Could not list orphaned files.");
+    } finally {
+      setBusy(btn, false);
+    }
+  });
 
   // site content is rendered (with its own buttons) by loadSiteContent.
 
@@ -1248,6 +1559,8 @@ function wireCms() {
 // ---------- wiring ----------
 function wire() {
   $("setupBtn").addEventListener("click", async () => {
+    if ($("setupBtn").disabled) return;
+    setBusy($("setupBtn"), true);
     setError($("setupError"), null);
     const secret = $("bootstrapSecret").value;
     const displayName = $("setupDisplayName").value.trim() || "Admin";
@@ -1277,10 +1590,14 @@ function wire() {
       }
     } catch (error) {
       setError($("setupError"), friendlyError(error, "Setup failed. Check the bootstrap secret and try again with your passkey."));
+    } finally {
+      setBusy($("setupBtn"), false);
     }
   });
 
   $("loginBtn").addEventListener("click", async () => {
+    if ($("loginBtn").disabled) return;
+    setBusy($("loginBtn"), true);
     setError($("loginError"), null);
     try {
       const options = await api("/api/admin/auth/options", { method: "POST", body: {} });
@@ -1293,6 +1610,8 @@ function wire() {
         return;
       }
       setError($("loginError"), friendlyError(error, "Passkey sign-in failed. Please try again."));
+    } finally {
+      setBusy($("loginBtn"), false);
     }
   });
 
@@ -1367,7 +1686,9 @@ function wire() {
   });
 
   $("saveStatusBtn").addEventListener("click", async () => {
-    if (!state.selectedId) return;
+    if (!state.selectedId || $("saveStatusBtn").disabled) return;
+    setBusy($("saveStatusBtn"), true);
+    setBusy($("deleteBtn"), true);
     setError($("dashError"), null);
     let data;
     try {
@@ -1380,6 +1701,8 @@ function wire() {
       $("dStatusText").textContent = data.message.status;
     } catch (error) {
       setError($("dashError"), friendlyError(error, "Could not save the status."));
+      setBusy($("saveStatusBtn"), false);
+      setBusy($("deleteBtn"), false);
       return;
     }
     // L9: the status change saved; a failed list reload is not a failed save.
@@ -1387,12 +1710,17 @@ function wire() {
       await loadMessages();
     } catch {
       setError($("dashError"), "Status saved, but refreshing the message list failed. Reload the page to see the latest data.");
+    } finally {
+      setBusy($("saveStatusBtn"), false);
+      setBusy($("deleteBtn"), false);
     }
   });
 
   $("deleteBtn").addEventListener("click", async () => {
-    if (!state.selectedId) return;
+    if (!state.selectedId || $("deleteBtn").disabled) return;
     if (!window.confirm("Delete this message permanently?")) return;
+    setBusy($("deleteBtn"), true);
+    setBusy($("saveStatusBtn"), true);
     setError($("dashError"), null);
     try {
       await api(`/api/admin/messages/${state.selectedId}`, {
@@ -1404,12 +1732,17 @@ function wire() {
       $("detailPanel").hidden = true;
     } catch (error) {
       setError($("dashError"), friendlyError(error, "Could not delete the message."));
+      setBusy($("deleteBtn"), false);
+      setBusy($("saveStatusBtn"), false);
       return;
     }
     try {
       await loadMessages();
     } catch {
       setError($("dashError"), "Message deleted, but refreshing the message list failed. Reload the page to see the latest data.");
+    } finally {
+      setBusy($("deleteBtn"), false);
+      setBusy($("saveStatusBtn"), false);
     }
   });
 
@@ -1421,6 +1754,8 @@ function wire() {
   });
 
   $("addCredentialBtn").addEventListener("click", async () => {
+    if ($("addCredentialBtn").disabled) return;
+    setBusy($("addCredentialBtn"), true);
     setError($("dashError"), null);
     const label = $("newCredLabel").value.trim();
     try {
@@ -1440,6 +1775,8 @@ function wire() {
       await loadCredentials();
     } catch (error) {
       setError($("dashError"), friendlyError(error, "Could not add a passkey."));
+    } finally {
+      setBusy($("addCredentialBtn"), false);
     }
   });
 

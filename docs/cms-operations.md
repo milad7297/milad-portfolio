@@ -105,11 +105,17 @@ Phase 0 specification set that defined the contracts implemented here.
   and the object remains as an unreachable orphan (no row ⇒ no way to
   reference or serve it) for bucket-inventory reconciliation. A clean
   `200` is returned only when the object is actually gone.
-- **Orphan reconciliation (manual, no auto-reaping in v1)**: list the bucket
-  (`wrangler r2 object list` / dashboard) and the `media.object_key` column;
-  delete keys with no row. Failed upload compensations can also strand
-  DB-less objects the same way. This is the documented cost of non-atomic
-  cross-system writes; no access is granted by an orphan.
+- **Orphan reconciliation (in-admin, no auto-reaping)**: the Media panel's
+  "Orphaned files" section lists bucket objects with no `media` row
+  (`GET /api/admin/media/orphans`, cursor-paged, read-only) beside their
+  keys/sizes. Deleting one (`DELETE /api/admin/media/orphans`) confirms in
+  the UI, requires step-up, and the server re-verifies immediately before
+  the delete that no row (live or soft-deleted) references the key —
+  `409 media_still_referenced` otherwise; every deletion is audited
+  (`media_orphan_deleted {object_key}`). Upload/replace keys can never be
+  adopted by a later row meanwhile (create-only puts, below). Failed
+  upload compensations strand DB-less objects the same way and reconcile
+  identically. No access is granted by an orphan.
 - **Residual upload risk (F4)**: `Request.formData()` buffers the whole body
   in memory before the 10 MiB file cap can be applied to the extracted file;
   the 11 MiB `Content-Length` gate bounds that buffer per request but
@@ -124,6 +130,17 @@ Phase 0 specification set that defined the contracts implemented here.
   projects/articles (small at portfolio scale — see limitations).
 - EXIF/metadata is **not** stripped in v1. Do not upload images whose
   metadata must not be published.
+- **Create-only R2 puts**: upload/replace write with
+  `onlyIf: { etagDoesNotMatch: "*" }` (Workers form of `If-None-Match: *`).
+  A key collision resolves to `null` (nothing stored) and retries with a
+  fresh key — a pre-existing object's bytes are never overwritten, and
+  compensation deletes run only for objects this request provably created.
+- **Conditional mutations**: project/article PATCH, status transitions,
+  soft-deletes, restores, and purges are compare-and-swap on the row state
+  read at request start, atomically coupled to their audit row; a lost
+  race returns `404`/`409` with no audit. Site-content saves additionally
+  require `expected_updated_at` (the loaded `updated_at`, or `null` to
+  create); a stale editor gets `409 conflict` and nothing is overwritten.
 
 ## Environment variables (names only — never commit values)
 
@@ -255,9 +272,9 @@ local emulation is **not** evidence about real R2/D1 unless stated.
   30 days but stays until an admin purges it (step-up). No cron in v1.
 - No EXIF stripping; upload only images cleared for publication.
 - `formData()` buffering residual risk (see Media pipeline).
-- `loadLiveRefs` scans all live projects/articles per media mutation/list —
-  fine at portfolio scale; revisit (indexed reference table) if content
-  reaches thousands of rows.
+- Reference loading (`loadLiveRefs`) is SQL-scoped to the media ids being
+  operated on (cover `IN` lists + `json_each` gallery membership), so cost
+  tracks page size, not table size.
 - Cross-system writes (D1 ↔ R2) are best-effort with compensation, not
   atomic; orphans are possible and handled operationally (above).
 - Remote D1/R2 behavior (batch atomicity edge cases, `json_each` in batch,
