@@ -22,6 +22,14 @@
       "migrations_dir": "migrations"
     }
   ],
+  "r2_buckets": [
+    {
+      // Private bucket, Worker-only access (no r2.dev/custom domain).
+      // Bucket must be created before deploying a Worker that uses it.
+      "binding": "MEDIA",
+      "bucket_name": "milad-portfolio-media-staging"
+    }
+  ],
   "vars": {
     "ENVIRONMENT": "staging",
     "RP_ID": "milad-portfolio-staging.miladbabo836.workers.dev",
