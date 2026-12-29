@@ -194,7 +194,10 @@ async function enterDashboard(authResponse) {
   showSection("dashboard");
   await loadMessages(true);
   await loadCredentials();
-  await loadCmsPanels();
+  // L9: CMS panels load in the background (loadCmsPanels surfaces its own
+  // per-panel errors). A slow/hung CMS fetch must not block the dashboard,
+  // Messages, or Security panels from painting.
+  loadCmsPanels();
 }
 
 function resetToLogin(message) {
@@ -414,6 +417,21 @@ function cmsShowOk(elementId, message) {
   el.hidden = !message;
 }
 
+// L9: refresh-after-mutation helper. The mutation has already succeeded
+// (and its success message shown) by the time this runs; a failed
+// follow-up reload is reported as exactly that — "saved, but the panel
+// could not be refreshed" — never as a failed save.
+async function refreshAfterMutation(errorElementId, refresh) {
+  try {
+    await refresh();
+  } catch {
+    setError(
+      $(errorElementId),
+      "The change was saved, but refreshing this panel failed. Reload the page to see the latest data.",
+    );
+  }
+}
+
 function setBusy(button, busy) {
   if (!button) return;
   button.disabled = busy;
@@ -472,13 +490,22 @@ function formatBytes(bytes) {
 }
 
 async function loadCmsPanels() {
-  await Promise.allSettled([
-    loadProjects(true),
-    loadArticles(true),
-    loadMedia(true),
-    loadSiteContent(),
-    loadAudit(true),
-  ]);
+  // L9: surface each panel's load failure in that panel's own error area
+  // instead of swallowing it via allSettled — an empty panel must never
+  // look indistinguishable from "loaded, nothing found".
+  const loaders = [
+    ["projError", () => loadProjects(true), "Could not load projects."],
+    ["artError", () => loadArticles(true), "Could not load articles."],
+    ["mediaError", () => loadMedia(true), "Could not load media."],
+    ["siteError", () => loadSiteContent(), "Could not load site content."],
+    ["auditError", () => loadAudit(true), "Could not load the audit log."],
+  ];
+  const results = await Promise.allSettled(loaders.map(([, run]) => run()));
+  results.forEach((result, index) => {
+    if (result.status === "rejected") {
+      cmsShowError(loaders[index][0], result.reason, loaders[index][2]);
+    }
+  });
 }
 
 // ------------------------------ projects ------------------------------
@@ -601,11 +628,15 @@ async function saveProject() {
       cmsState.projects.editingId = data.project.id;
       cmsShowOk("projOk", "Project created as a draft.");
     }
-    await loadProjects();
-    await openProjectEditor(cmsState.projects.editingId);
   } catch (error) {
     cmsShowError("projectFormError", error, "Could not save the project.");
+    return;
   }
+  // L9: the save above succeeded; a failed reload is not a failed save.
+  await refreshAfterMutation("projectFormError", async () => {
+    await loadProjects();
+    await openProjectEditor(cmsState.projects.editingId);
+  });
 }
 
 async function projectTransition(action) {
@@ -626,11 +657,14 @@ async function projectTransition(action) {
     } else {
       await cmsMutate(`/api/admin/projects/${id}/${action}`, "POST", {});
     }
-    await loadProjects();
-    if (cmsState.projects.editingId) await openProjectEditor(cmsState.projects.editingId);
   } catch (error) {
     cmsShowError("projectFormError", error, "Action failed.");
+    return;
   }
+  await refreshAfterMutation("projectFormError", async () => {
+    await loadProjects();
+    if (cmsState.projects.editingId) await openProjectEditor(cmsState.projects.editingId);
+  });
 }
 
 // ------------------------------ articles ------------------------------
@@ -757,11 +791,14 @@ async function saveArticle() {
       cmsState.articles.editingId = data.article.id;
       cmsShowOk("artOk", "Article created as a draft.");
     }
-    await loadArticles();
-    await openArticleEditor(cmsState.articles.editingId);
   } catch (error) {
     cmsShowError("articleFormError", error, "Could not save the article.");
+    return;
   }
+  await refreshAfterMutation("articleFormError", async () => {
+    await loadArticles();
+    await openArticleEditor(cmsState.articles.editingId);
+  });
 }
 
 async function previewArticle() {
@@ -805,11 +842,14 @@ async function articleTransition(action) {
     } else {
       await cmsMutate(`/api/admin/articles/${id}/${action}`, "POST", {});
     }
-    await loadArticles();
-    if (cmsState.articles.editingId) await openArticleEditor(cmsState.articles.editingId);
   } catch (error) {
     cmsShowError("articleFormError", error, "Action failed.");
+    return;
   }
+  await refreshAfterMutation("articleFormError", async () => {
+    await loadArticles();
+    if (cmsState.articles.editingId) await openArticleEditor(cmsState.articles.editingId);
+  });
 }
 
 // ------------------------------ media ------------------------------
@@ -915,11 +955,14 @@ async function saveMediaMeta() {
       display_name: $("mDisplayName").value.trim(),
     });
     cmsShowOk("mediaOk", "Media metadata saved.");
-    await loadMedia();
-    await openMediaDetail(id);
   } catch (error) {
     cmsShowError("mediaError", error, "Could not save media metadata.");
+    return;
   }
+  await refreshAfterMutation("mediaError", async () => {
+    await loadMedia();
+    await openMediaDetail(id);
+  });
 }
 
 async function sendMediaFile(path, file) {
@@ -950,17 +993,21 @@ async function uploadMedia() {
   cmsShowOk("mediaOk", "");
   const btn = $("mediaUploadBtn");
   setBusy(btn, true);
-  $("mediaUploadState").textContent = "Uploading…";
+  $("mediaUploadState").textContent = "Uploading\u2026";
+  let uploaded = false;
   try {
     await sendMediaFile("/api/admin/media", file);
     input.value = "";
     cmsShowOk("mediaOk", "Uploaded.");
-    await loadMedia(true);
+    uploaded = true;
   } catch (error) {
     cmsShowError("mediaError", error, "Upload failed. Only JPEG, PNG, or WebP up to 10 MB are accepted.");
   } finally {
     setBusy(btn, false);
     $("mediaUploadState").textContent = "";
+  }
+  if (uploaded) {
+    await refreshAfterMutation("mediaError", () => loadMedia(true));
   }
 }
 
@@ -974,16 +1021,28 @@ async function replaceMedia() {
   cmsShowOk("mediaOk", "");
   const btn = $("replaceMediaBtn");
   setBusy(btn, true);
+  let replaced = false;
   try {
-    await withStepUpRetry(() => sendMediaFile(`/api/admin/media/${id}/replace`, file));
+    const data = await withStepUpRetry(() => sendMediaFile(`/api/admin/media/${id}/replace`, file));
     input.value = "";
     cmsShowOk("mediaOk", "Media replaced. References now point at the new file.");
-    await loadMedia();
-    await openMediaDetail(cmsState.media.selectedId);
+    // L8: select and display the NEW media record from the response, not
+    // the superseded (now soft-deleted) one.
+    const newId = data?.media?.id;
+    if (Number.isSafeInteger(newId) && newId > 0) {
+      cmsState.media.selectedId = newId;
+    }
+    replaced = true;
   } catch (error) {
     cmsShowError("mediaError", error, "Replace failed.");
   } finally {
     setBusy(btn, false);
+  }
+  if (replaced) {
+    await refreshAfterMutation("mediaError", async () => {
+      await loadMedia();
+      await openMediaDetail(cmsState.media.selectedId);
+    });
   }
 }
 
@@ -1005,11 +1064,14 @@ async function mediaTransition(action) {
       $("mediaDetail").hidden = true;
       cmsShowOk("mediaOk", "Media purged permanently.");
     }
-    await loadMedia();
-    if (cmsState.media.selectedId) await openMediaDetail(cmsState.media.selectedId);
   } catch (error) {
     cmsShowError("mediaError", error, "Action failed.");
+    return;
   }
+  await refreshAfterMutation("mediaError", async () => {
+    await loadMedia();
+    if (cmsState.media.selectedId) await openMediaDetail(cmsState.media.selectedId);
+  });
 }
 
 // ------------------------------ site content ------------------------------
@@ -1307,17 +1369,24 @@ function wire() {
   $("saveStatusBtn").addEventListener("click", async () => {
     if (!state.selectedId) return;
     setError($("dashError"), null);
+    let data;
     try {
       const status = $("dStatusSelect").value;
-      const data = await api(`/api/admin/messages/${state.selectedId}`, {
+      data = await api(`/api/admin/messages/${state.selectedId}`, {
         method: "PATCH",
         body: { status },
         headers: authHeaders(),
       });
       $("dStatusText").textContent = data.message.status;
-      await loadMessages();
     } catch (error) {
       setError($("dashError"), friendlyError(error, "Could not save the status."));
+      return;
+    }
+    // L9: the status change saved; a failed list reload is not a failed save.
+    try {
+      await loadMessages();
+    } catch {
+      setError($("dashError"), "Status saved, but refreshing the message list failed. Reload the page to see the latest data.");
     }
   });
 
@@ -1333,9 +1402,14 @@ function wire() {
       });
       state.selectedId = null;
       $("detailPanel").hidden = true;
-      await loadMessages();
     } catch (error) {
       setError($("dashError"), friendlyError(error, "Could not delete the message."));
+      return;
+    }
+    try {
+      await loadMessages();
+    } catch {
+      setError($("dashError"), "Message deleted, but refreshing the message list failed. Reload the page to see the latest data.");
     }
   });
 

@@ -75,7 +75,11 @@ Phase 0 specification set that defined the contracts implemented here.
   ≤10 MiB file. Pre-parse gate: multipart with exactly one boundary,
   a present and valid `Content-Length` ≤11 MiB total is required before
   `formData()` runs; at most 4 parts / 3 text fields (each ≤2048 B);
-  no R2 write happens before every validation passes.
+  no R2 write happens before every validation passes. Known parsing
+  limitation (fail-closed): a *quoted* boundary value containing `;`
+  or embedded `"` is rejected with `400 invalid_multipart`; RFC 2046
+  boundary characters never include `;` and browser `FormData`
+  boundaries are unaffected.
 - **F1 ordering**: D1 statements (row + audit) are prepared before the R2
   `put`. Compensating deletes run **only** when the D1 commit fails. After a
   successful commit the response is built from known inserted values, so a
@@ -83,9 +87,24 @@ Phase 0 specification set that defined the contracts implemented here.
   Replace uses one batch: insert new row → repoint project cover/gallery and
   article covers via `last_insert_rowid()` → soft-delete old row → audit
   (`media_replaced {old_id,new_id}`); the new row inherits alt text/caption.
-- **Purge ordering**: the conditional DB delete + audit commits first, then
-  the R2 object is deleted best-effort. A failed object delete leaves an
-  unreachable orphan (no row ⇒ no way to reference or serve it).
+  Step-up enforcement for published references is re-decided **inside** the
+  batch by a claim statement (statement 0): the claim applies only if
+  step-up was consumed for this request or no published reference exists
+  at batch-execution time, and every later statement is guarded on the
+  claim marker. A publish committing between the advisory pre-check and
+  the batch therefore yields `403 step_up_required` with zero DB writes
+  and the just-put object compensated — no post-commit check is relied
+  upon. The replacement file is fully validated before step-up is
+  consumed, so an invalid file never burns the single-use grant.
+- **Purge ordering**: a missing `MEDIA` binding is detected up front
+  (`500 config_error`, nothing deleted, step-up grant intact). The
+  conditional DB delete + audit then commits first, and only then is the
+  R2 object deleted. If that delete fails the response is
+  `500 storage_error` with `purged: true` — the row/audit stay purged
+  (the DB is authoritative; two-phase DB+R2 deletion cannot be atomic)
+  and the object remains as an unreachable orphan (no row ⇒ no way to
+  reference or serve it) for bucket-inventory reconciliation. A clean
+  `200` is returned only when the object is actually gone.
 - **Orphan reconciliation (manual, no auto-reaping in v1)**: list the bucket
   (`wrangler r2 object list` / dashboard) and the `media.object_key` column;
   delete keys with no row. Failed upload compensations can also strand
