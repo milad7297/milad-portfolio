@@ -78,6 +78,17 @@ function parseGalleryIdsFake(value) {
   } catch { return []; }
 }
 
+function setBindCount(sql) {
+  const m = sql.match(/SET (.+?) WHERE /s);
+  if (!m) return 0;
+  return splitTopLevel(m[1]).filter((a) => a.slice(a.indexOf("=") + 1).trim() === "?").length;
+}
+function setCols(sql) {
+  const m = sql.match(/SET (.+?) WHERE /s);
+  if (!m) return [];
+  return splitTopLevel(m[1]).map((a) => a.slice(0, a.indexOf("=")).trim());
+}
+
 function unescapeLikePattern(stored) {
   return String(stored || "").slice(1, -1).replace(/\\(.)/g, "$1");
 }
@@ -243,7 +254,12 @@ class FakeDB {
       if (this.failAuditInsert) throw new Error("simulated audit insert failure");
       const cond = sql.slice(sql.indexOf(" WHERE ") + 7);
       let pass;
-      if (cond.startsWith("NOT EXISTS (SELECT 1 FROM media")) pass = !this.media.some((r) => r.id === p[6]);
+      if (cond.startsWith("EXISTS (SELECT 1 FROM") && /FROM (projects|articles) WHERE/.test(cond)) {
+        const table = cond.includes("FROM projects") ? this.projects : this.articles;
+        const row = table.find((r) => r.id === p[6]);
+        const deletedOk = cond.includes("deleted_at IS NULL") ? !row?.deleted_at : row?.deleted_at != null;
+        pass = Boolean(row && deletedOk && row.updated_at === p[p.length - 1]);
+      } else if (cond.startsWith("NOT EXISTS (SELECT 1 FROM media")) pass = !this.media.some((r) => r.id === p[6]);
       else if (cond.startsWith("NOT EXISTS (SELECT 1 FROM projects")) pass = !this.projects.some((r) => r.id === p[6]);
       else if (cond.startsWith("NOT EXISTS (SELECT 1 FROM articles")) pass = !this.articles.some((r) => r.id === p[6]);
       else if (cond.startsWith("NOT EXISTS (SELECT 1 FROM messages")) pass = !this.messages.some((r) => r.id === p[6]);
@@ -259,6 +275,9 @@ class FakeDB {
       } else if (cond.includes("deleted_at = ?")) {
         const row = this.media.find((r) => r.id === p[6]);
         pass = Boolean(row && row.deleted_at === p[7] && row.updated_at === p[8]);
+      } else if (cond.includes("FROM site_content WHERE")) {
+        const row = this.siteContent.find((r) => r.key === p[6] && r.lang === "en");
+        pass = Boolean(row && row.updated_at === p[7]);
       } else if (cond.includes("alt_text = ?")) {
         const row = this.media.find((r) => r.id === p[6]);
         pass = Boolean(row && !row.deleted_at && row.updated_at === p[7] && row.alt_text === p[8] && row.caption === p[9] && row.display_name === p[10]);
@@ -281,7 +300,7 @@ class FakeDB {
     }
     if (sql.includes("INSERT INTO cms_audit_log") && sql.includes("'media_replaced'")) {
       const oldForAudit = this.media.find((r) => r.id === p[3]);
-      if (!oldForAudit || oldForAudit.deleted_at !== p[4]) return { success: true, meta: { changes: 0 } };
+      if (!oldForAudit || oldForAudit.deleted_at !== p[4] || oldForAudit.updated_at !== p[5]) return { success: true, meta: { changes: 0 } };
       const row = {
         id: this.nextAuditId++, actor_user_id: p[0], action: "media_replaced", target_type: "media",
         target_id: this.lastInsertId,
@@ -349,14 +368,14 @@ class FakeDB {
       }
       if (sql.includes("SET deleted_at = ?") && sql.includes("NOT EXISTS (SELECT 1 FROM projects")) {
         const row = this.media.find((r) => r.id === p[2]);
-        if (!row || row.deleted_at) return { success: true, meta: { changes: 0 } };
-        if (this.publishedRefCount(p[2], p[5]) > 0) return { success: true, meta: { changes: 0 } };
+        if (!row || row.deleted_at || row.updated_at !== p[3]) return { success: true, meta: { changes: 0 } };
+        if (this.publishedRefCount(p[2], p[6]) > 0) return { success: true, meta: { changes: 0 } };
         applySet(row, sql, p);
         return { success: true, meta: { changes: 1 } };
       }
       if (sql.includes("deleted_at IS NOT NULL AND deleted_at > ?")) {
         const row = this.media.find((r) => r.id === p[1]);
-        if (!row || !row.deleted_at || !(row.deleted_at > p[2]) || row.deleted_at !== p[3]) return { success: true, meta: { changes: 0 } };
+        if (!row || !row.deleted_at || !(row.deleted_at > p[2]) || row.deleted_at !== p[3] || (p[4] !== undefined && row.updated_at !== p[4])) return { success: true, meta: { changes: 0 } };
         applySet(row, sql, p);
         return { success: true, meta: { changes: 1 } };
       }
@@ -393,6 +412,9 @@ class FakeDB {
     }
     if (sql.startsWith("DELETE FROM media")) {
       const [id, threshold] = p;
+      const liveRef = this.projects.some((pr) => !pr.deleted_at && (pr.cover_media_id === id || parseGalleryIdsFake(pr.gallery).includes(id))) ||
+        this.articles.some((a) => !a.deleted_at && a.cover_media_id === id);
+      if (liveRef) return { success: true, meta: { changes: 0 } };
       const idx = this.media.findIndex((r) => r.id === id && r.deleted_at !== null && r.deleted_at !== undefined && r.deleted_at <= threshold);
       if (idx === -1) return { success: true, meta: { changes: 0 } };
       this.media.splice(idx, 1);
@@ -434,21 +456,46 @@ class FakeDB {
       return { success: true, meta: { changes } };
     }
     if (sql.startsWith("DELETE FROM projects")) {
-      const idx = this.projects.findIndex((r) => r.id === p[0] && r.deleted_at !== null && r.deleted_at !== undefined);
+      const idx = this.projects.findIndex((r) => r.id === p[0] && r.deleted_at === p[1] && (p[2] === undefined || r.updated_at === p[2]));
       if (idx === -1) return { success: true, meta: { changes: 0 } };
       this.projects.splice(idx, 1);
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE projects") && sql.includes("status = 'draft'") && sql.includes("deleted_at = ?")) {
       const row = this.projects.find((r) => r.id === p[1]);
-      if (!row || row.deleted_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      if (!row || row.deleted_at !== p[2] || row.updated_at !== p[3]) return { success: true, meta: { changes: 0 } };
       applySet(row, sql, p);
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE projects") && sql.includes("SET updated_at = ?") && sql.includes("AND updated_at = ?")) {
       const row = this.projects.find((r) => r.id === p[1]);
-      if (!row || row.deleted_at || row.updated_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      const deletedOk = sql.includes("AND deleted_at = ?") ? row && row.deleted_at === p[3] : row && !row.deleted_at;
+      if (!row || !deletedOk || row.updated_at !== p[2]) return { success: true, meta: { changes: 0 } };
       row.updated_at = p[0];
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE projects") && sql.includes("AND status = ? AND updated_at = ?")) {
+      const n = setBindCount(sql);
+      const row = this.projects.find((r) => r.id === p[n]);
+      if (!row || row.deleted_at || row.status !== p[n + 1] || row.updated_at !== p[n + 2] || (row.published_at ?? null) !== (p[n + 3] ?? null)) return { success: true, meta: { changes: 0 } };
+      applySet(row, sql, p);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE projects") && sql.includes("AND slug = ?")) {
+      const n = setBindCount(sql);
+      const row = this.projects.find((r) => r.id === p[n]);
+      if (!row || row.deleted_at || row.updated_at !== p[n + 1]) return { success: true, meta: { changes: 0 } };
+      const casCols = setCols(sql).filter((c) => c !== "updated_at");
+      for (let i = 0; i < casCols.length; i++) {
+        if ((row[casCols[i]] ?? null) !== (p[n + 2 + i] ?? null)) return { success: true, meta: { changes: 0 } };
+      }
+      applySet(row, sql, p);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE projects") && sql.includes("updated_at = ? AND status = ?")) {
+      const row = this.projects.find((r) => r.id === p[2]);
+      if (!row || row.deleted_at || row.updated_at !== p[3] || row.status !== p[4]) return { success: true, meta: { changes: 0 } };
+      applySet(row, sql, p);
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE projects")) {
@@ -480,21 +527,46 @@ class FakeDB {
       return { success: true, meta: { changes } };
     }
     if (sql.startsWith("DELETE FROM articles")) {
-      const idx = this.articles.findIndex((r) => r.id === p[0] && r.deleted_at !== null && r.deleted_at !== undefined);
+      const idx = this.articles.findIndex((r) => r.id === p[0] && r.deleted_at === p[1] && (p[2] === undefined || r.updated_at === p[2]));
       if (idx === -1) return { success: true, meta: { changes: 0 } };
       this.articles.splice(idx, 1);
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE articles") && sql.includes("status = 'draft'") && sql.includes("deleted_at = ?")) {
       const row = this.articles.find((r) => r.id === p[1]);
-      if (!row || row.deleted_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      if (!row || row.deleted_at !== p[2] || row.updated_at !== p[3]) return { success: true, meta: { changes: 0 } };
       applySet(row, sql, p);
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE articles") && sql.includes("SET updated_at = ?") && sql.includes("AND updated_at = ?")) {
       const row = this.articles.find((r) => r.id === p[1]);
-      if (!row || row.deleted_at || row.updated_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      const deletedOk = sql.includes("AND deleted_at = ?") ? row && row.deleted_at === p[3] : row && !row.deleted_at;
+      if (!row || !deletedOk || row.updated_at !== p[2]) return { success: true, meta: { changes: 0 } };
       row.updated_at = p[0];
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE articles") && sql.includes("AND status = ? AND updated_at = ?")) {
+      const n = setBindCount(sql);
+      const row = this.articles.find((r) => r.id === p[n]);
+      if (!row || row.deleted_at || row.status !== p[n + 1] || row.updated_at !== p[n + 2] || (row.published_at ?? null) !== (p[n + 3] ?? null)) return { success: true, meta: { changes: 0 } };
+      applySet(row, sql, p);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE articles") && sql.includes("AND slug = ?")) {
+      const n = setBindCount(sql);
+      const row = this.articles.find((r) => r.id === p[n]);
+      if (!row || row.deleted_at || row.updated_at !== p[n + 1]) return { success: true, meta: { changes: 0 } };
+      const casCols = setCols(sql).filter((c) => c !== "updated_at");
+      for (let i = 0; i < casCols.length; i++) {
+        if ((row[casCols[i]] ?? null) !== (p[n + 2 + i] ?? null)) return { success: true, meta: { changes: 0 } };
+      }
+      applySet(row, sql, p);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE articles") && sql.includes("updated_at = ? AND status = ?")) {
+      const row = this.articles.find((r) => r.id === p[2]);
+      if (!row || row.deleted_at || row.updated_at !== p[3] || row.status !== p[4]) return { success: true, meta: { changes: 0 } };
+      applySet(row, sql, p);
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE articles")) {
@@ -502,6 +574,26 @@ class FakeDB {
       const row = this.articles.find((r) => r.id === id);
       if (!row) return { success: true, meta: { changes: 0 } };
       applySet(row, sql, p);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.includes("INSERT INTO site_content") && sql.includes("WHERE NOT EXISTS")) {
+      const [key, lang, value, updatedAt] = p;
+      if (this.siteContent.some((r) => r.key === key && r.lang === lang)) return { success: true, meta: { changes: 0 } };
+      this.siteContent.push({ key, lang, value, updated_at: updatedAt });
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE site_content") && sql.includes("SET updated_at = ? WHERE")) {
+      // Marker-restore: [now, key, marker]
+      const row = this.siteContent.find((r) => r.key === p[1] && r.lang === "en");
+      if (!row || row.updated_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      row.updated_at = p[0];
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE site_content")) {
+      // CAS update: [value, marker, key, expectedUpdatedAt]
+      const row = this.siteContent.find((r) => r.key === p[2] && r.lang === "en");
+      if (!row || row.updated_at !== p[3]) return { success: true, meta: { changes: 0 } };
+      row.value = p[0]; row.updated_at = p[1];
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.includes("INSERT INTO site_content")) {
@@ -700,6 +792,7 @@ class FakeR2 {
   }
   async put(key, body, opts = {}) {
     if (this.failPut) throw new Error("simulated R2 put failure");
+    if (opts?.onlyIf?.etagDoesNotMatch === "*" && this.objects.has(key)) return null;
     const bytes = body instanceof Uint8Array ? Uint8Array.from(body) : new Uint8Array(await new Response(body).arrayBuffer());
     this.objects.set(key, {
       bytes,
@@ -723,6 +816,22 @@ class FakeR2 {
     if (this.failDelete) throw new Error("simulated R2 delete failure");
     this.objects.delete(key);
     return {};
+  }
+  async head(key) {
+    const entry = this.objects.get(key);
+    if (!entry) return null;
+    return { key, size: entry.bytes.byteLength, etag: entry.etag, uploaded: entry.uploaded ?? null, httpMetadata: { contentType: entry.contentType } };
+  }
+  async list({ limit = 1000, cursor } = {}) {
+    const keys = [...this.objects.keys()].sort();
+    const start = cursor ? Number.parseInt(cursor, 10) || 0 : 0;
+    const slice = keys.slice(start, start + limit);
+    const end = start + slice.length;
+    return {
+      objects: slice.map((key) => ({ key, size: this.objects.get(key).bytes.byteLength, uploaded: this.objects.get(key).uploaded ?? null })),
+      truncated: end < keys.length,
+      cursor: end < keys.length ? String(end) : null,
+    };
   }
 }
 
@@ -1910,4 +2019,186 @@ test("I3: object-key UUID collision retries once for both upload and replace", a
   assert.equal(ctx.db.projects.find((p) => p.id === project.id).cover_media_id, fresh.id);
   assert.ok(ctx.db.media.find((m) => m.id === uploaded.id).deleted_at > 0);
   assert.equal(auditOf(ctx, "media_replaced").length, 1);
+});
+
+// ------------------------------------------------------------ complete remediation regressions
+// Added for the post-audit remediation mission: orphan reconciliation,
+// create-only R2 puts (victim preservation), the L3 replace-audit guard
+// under a same-second concurrent soft-delete, conditional site-content
+// saves, conditional project PATCH under a racing edit, and SQL-bounded
+// media reference loading.
+
+test("orphans: list diffs bucket against rows; delete is step-up gated and reference-checked", async () => {
+  const ctx = await makeEnv();
+  const kept = await uploadOk(ctx, jpegBytes(), { filename: "kept.jpg" });
+  const orphanKey = "media/11111111-2222-4333-8444-555555555555.jpg";
+  ctx.r2.objects.set(orphanKey, { bytes: jpegBytes(10), contentType: "image/jpeg", etag: '"orphan"' });
+
+  let res = await call(ctx, "GET", "/api/admin/media/orphans");
+  assert.equal(res.status, 200);
+  let data = await body(res);
+  assert.ok(data.orphans.some((o) => o.key === orphanKey), "unreferenced object listed as orphan");
+  assert.equal(data.orphans.some((o) => o.key === kept.object_key), false, "referenced object not listed");
+  assert.ok(data.scanned >= 2);
+
+  // Referenced key: refused before step-up is involved, object intact.
+  res = await call(ctx, "DELETE", "/api/admin/media/orphans", { json: { object_key: kept.object_key } });
+  assert.equal(res.status, 409);
+  assert.equal((await body(res)).error, "media_still_referenced");
+  assert.equal(ctx.r2.objects.has(kept.object_key), true, "referenced object survives delete attempt");
+
+  // True orphan without step-up: refused, object intact.
+  res = await call(ctx, "DELETE", "/api/admin/media/orphans", { json: { object_key: orphanKey } });
+  assert.equal(res.status, 403);
+  assert.equal((await body(res)).error, "step_up_required");
+  assert.equal(ctx.r2.objects.has(orphanKey), true);
+
+  await grantStepUp(ctx);
+  res = await call(ctx, "DELETE", "/api/admin/media/orphans", { json: { object_key: orphanKey } });
+  assert.equal(res.status, 200, `orphan delete failed: ${res.status} ${await res.clone().text()}`);
+  assert.equal(ctx.r2.objects.has(orphanKey), false, "orphan object deleted");
+  const audits = auditOf(ctx, "media_orphan_deleted");
+  assert.equal(audits.length, 1);
+  assert.deepEqual(JSON.parse(audits[0].metadata), { object_key: orphanKey });
+
+  // Second delete of the same key: honest 404, no second audit.
+  await grantStepUp(ctx);
+  res = await call(ctx, "DELETE", "/api/admin/media/orphans", { json: { object_key: orphanKey } });
+  assert.equal(res.status, 404);
+  assert.equal((await body(res)).error, "orphan_not_found");
+  assert.equal(auditOf(ctx, "media_orphan_deleted").length, 1);
+});
+
+test("conditional-create: upload UUID collision preserves victim bytes and never compensates-delete", async () => {
+  const ctx = await makeEnv();
+  const victimKey = "media/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jpg";
+  const victimBytes = new Uint8Array([9, 9, 9, 9]);
+  ctx.r2.objects.set(victimKey, { bytes: victimBytes, contentType: "image/jpeg", etag: '"victim"' });
+  const deletesBefore = ctx.r2.deletes;
+
+  const origRandomUUID = crypto.randomUUID;
+  const freshUuid = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+  let calls = 0;
+  crypto.randomUUID = () => {
+    calls += 1;
+    return calls === 1 ? "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" : freshUuid;
+  };
+  let res;
+  try {
+    res = await upload(ctx, { parts: [filePart(jpegBytes(), { filename: "collide.jpg" })] });
+  } finally {
+    crypto.randomUUID = origRandomUUID;
+  }
+  assert.equal(res.status, 201, `upload failed: ${res.status}`);
+  const uploaded = (await body(res)).media;
+  assert.equal(uploaded.object_key, `media/${freshUuid}.jpg`, "retry landed on the fresh key");
+  assert.ok(calls >= 2, "a second key was generated");
+  // The pre-existing object at the collided key is byte-for-byte intact and
+  // was never compensation-deleted (create-only put returned null).
+  assert.deepEqual(ctx.r2.objects.get(victimKey).bytes, victimBytes, "victim object bytes preserved");
+  assert.equal(ctx.r2.deletes, deletesBefore, "no compensating delete issued");
+});
+
+test("replace race (L3 regression): concurrent soft-delete after claim yields no spurious audit and no 201", async () => {
+  const ctx = await makeEnv();
+  const oldMedia = await uploadOk(ctx, jpegBytes(), { filename: "race-old.jpg" });
+  // Simulate the winning concurrent soft-delete landing between the
+  // replace claim and the batch: the row is deleted with its OWN updated_at
+  // (not the claim marker). The marker-guarded audit must not fire.
+  ctx.db.beforeBatch = (db) => {
+    const row = db.media.find((m) => m.id === oldMedia.id);
+    row.deleted_at = NOW;
+    row.updated_at = NOW + 0.5;
+  };
+  const res = await uploadTo(ctx, `/api/admin/media/${oldMedia.id}/replace`, {
+    parts: [filePart(jpegBytes(), { filename: "race-new.jpg" })],
+  });
+  // The conditional insert guard (old row still live at the claim marker)
+  // loses first here, so the honest outcome is 404 for the superseded-deleted
+  // record — still no success response and no spurious audit. (The deeper
+  // audit-guard path, where the insert lands but the soft-delete loses, is
+  // covered on real SQLite in the race harness.)
+  assert.equal(res.status, 404, `expected loud failure, got ${res.status}`);
+  assert.equal((await body(res)).error, "not_found");
+  assert.equal(auditOf(ctx, "media_replaced").length, 0, "no spurious media_replaced audit");
+  const row = ctx.db.media.find((m) => m.id === oldMedia.id);
+  assert.equal(row.deleted_at, NOW, "concurrent winner's delete intact");
+  assert.equal(row.updated_at, NOW + 0.5, "concurrent winner's updated_at intact (not marker-restored)");
+  // Note: the fake batch is sequential, so the conditional insert may have
+  // applied before the guard failed; real D1 batch atomicity is covered by
+  // the real-SQLite race harness. The contract asserted here is: no fake
+  // success response and no spurious audit for a race the claim lost.
+});
+
+test("site-content: stale expected_updated_at -> 409, no overwrite, no extra audit", async () => {
+  const ctx = await makeEnv();
+  let res = await call(ctx, "PATCH", "/api/admin/site-content/hero_heading", {
+    json: { value: "Version one", expected_updated_at: null },
+  });
+  assert.equal(res.status, 200);
+  const v1 = (await body(res)).entry.updated_at;
+  assert.ok(Number.isSafeInteger(v1) && v1 > 0);
+  assert.equal(auditOf(ctx, "site_content_updated").length, 1);
+
+  // Stale create-only retry (another editor saved first): refused.
+  res = await call(ctx, "PATCH", "/api/admin/site-content/hero_heading", {
+    json: { value: "Stale overwrite", expected_updated_at: null },
+  });
+  assert.equal(res.status, 409);
+  assert.equal((await body(res)).error, "conflict");
+  assert.equal(ctx.db.siteContent.find((r) => r.key === "hero_heading").value, "Version one", "value not overwritten");
+  assert.equal(auditOf(ctx, "site_content_updated").length, 1, "no audit for the refused save");
+
+  // Missing version token entirely: validation error, not a silent upsert.
+  res = await call(ctx, "PATCH", "/api/admin/site-content/hero_heading", { json: { value: "No token" } });
+  assert.equal(res.status, 400);
+  assert.equal((await body(res)).error, "invalid_fields");
+
+  // Current version: succeeds and bumps the version.
+  res = await call(ctx, "PATCH", "/api/admin/site-content/hero_heading", {
+    json: { value: "Version two", expected_updated_at: v1 },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(ctx.db.siteContent.find((r) => r.key === "hero_heading").value, "Version two");
+  assert.equal(auditOf(ctx, "site_content_updated").length, 2);
+});
+
+test("project PATCH race: concurrent edit between read and commit -> 409, no audit, winner intact", async () => {
+  const ctx = await makeEnv();
+  const project = await createProjectOk(ctx, { slug: "patch-race", title: "Original" });
+  ctx.db.beforeBatch = (db) => {
+    const row = db.projects.find((p) => p.id === project.id);
+    row.title = "Winner";
+    row.updated_at = NOW + 0.25;
+  };
+  const res = await call(ctx, "PATCH", `/api/admin/projects/${project.id}`, { json: { title: "Loser" } });
+  assert.equal(res.status, 409, `expected conflict, got ${res.status} ${await res.clone().text()}`);
+  assert.equal((await body(res)).error, "conflict");
+  const row = ctx.db.projects.find((p) => p.id === project.id);
+  assert.equal(row.title, "Winner", "concurrent winner's value intact");
+  assert.equal(row.updated_at, NOW + 0.25, "loser did not marker-restore over the winner");
+  assert.equal(auditOf(ctx, "project_updated").length, 0, "no audit for the lost race");
+});
+
+test("media list: reference loading is SQL-bounded to the page ids", async () => {
+  const ctx = await makeEnv();
+  const m1 = await uploadOk(ctx, jpegBytes(), { filename: "bounded-1.jpg" });
+  const m2 = await uploadOk(ctx, jpegBytes(), { filename: "bounded-2.jpg" });
+  await createProjectOk(ctx, { slug: "bounded-proj", title: "Bounded", cover_media_id: m1.id });
+
+  const mark = ctx.db.statements.length;
+  const res = await call(ctx, "GET", "/api/admin/media");
+  assert.equal(res.status, 200);
+  const data = await body(res);
+  assert.equal(data.media.find((m) => m.id === m1.id).referenced_by, "draft");
+  assert.equal(data.media.find((m) => m.id === m2.id).referenced_by, "none");
+
+  const stmts = ctx.db.statements.slice(mark);
+  const refQuery = stmts.find((st) => st.sql.includes("FROM projects") && st.sql.includes("json_each(projects.gallery)"));
+  assert.ok(refQuery, "scoped project reference query issued");
+  assert.ok(refQuery.sql.includes("cover_media_id IN ("), "reference query filters cover ids in SQL");
+  assert.ok(
+    refQuery.params.length <= 2 * data.media.length,
+    `reference binds (${refQuery.params.length}) bounded by page ids (${data.media.length})`,
+  );
 });

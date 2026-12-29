@@ -78,6 +78,17 @@ function parseGalleryIdsFake(value) {
   } catch { return []; }
 }
 
+function setBindCount(sql) {
+  const m = sql.match(/SET (.+?) WHERE /s);
+  if (!m) return 0;
+  return splitTopLevel(m[1]).filter((a) => a.slice(a.indexOf("=") + 1).trim() === "?").length;
+}
+function setCols(sql) {
+  const m = sql.match(/SET (.+?) WHERE /s);
+  if (!m) return [];
+  return splitTopLevel(m[1]).map((a) => a.slice(0, a.indexOf("=")).trim());
+}
+
 function unescapeLikePattern(stored) {
   return String(stored || "").slice(1, -1).replace(/\\(.)/g, "$1");
 }
@@ -140,6 +151,11 @@ class FakeDB {
           const m = cond.match(/action = '([^']+)'/);
           if (m) pass = !this.audit.some((a) => a.action === m[1] && a.target_id === p[7]);
         }
+      } else if (cond.startsWith("EXISTS (SELECT 1 FROM") && /FROM (projects|articles) WHERE/.test(cond)) {
+        const table = cond.includes("FROM projects") ? this.projects : this.articles;
+        const row = table.find((r) => r.id === p[6]);
+        const deletedOk = cond.includes("deleted_at IS NULL") ? !row?.deleted_at : row?.deleted_at != null;
+        pass = Boolean(row && deletedOk && row.updated_at === p[p.length - 1]);
       } else if (cond.includes("deleted_at = ?")) {
         const row = this.media.find((r) => r.id === p[6]);
         pass = Boolean(row && row.deleted_at === p[7] && row.updated_at === p[8]);
@@ -186,16 +202,23 @@ class FakeDB {
         return { success: true, meta: { changes: 1 } };
       }
       if (sql.includes("SET deleted_at = ?") && sql.includes("json_each(projects.gallery)")) {
-        // soft-delete: [now,now,id,projCoverId,projGalleryId,now,artCoverId]
+        // soft-delete: [now,marker,id,prevUpdatedAt,projCoverId,projGalleryId,guardNow,artCoverId]
         const row = this.media.find((r) => r.id === p[2]);
-        if (!row || row.deleted_at) return { success: true, meta: { changes: 0 } };
-        if (this.publishedRefCount(p[2], p[5]) > 0) return { success: true, meta: { changes: 0 } };
+        if (!row || row.deleted_at || row.updated_at !== p[3]) return { success: true, meta: { changes: 0 } };
+        if (this.publishedRefCount(p[2], p[6]) > 0) return { success: true, meta: { changes: 0 } };
         applySet(row, sql, p);
         return { success: true, meta: { changes: 1 } };
       }
       if (sql.includes("deleted_at IS NOT NULL AND deleted_at > ?")) {
         const row = this.media.find((r) => r.id === p[1]);
-        if (!row || !row.deleted_at || !(row.deleted_at > p[2]) || row.deleted_at !== p[3]) return { success: true, meta: { changes: 0 } };
+        if (!row || !row.deleted_at || !(row.deleted_at > p[2]) || row.deleted_at !== p[3] || (p[4] !== undefined && row.updated_at !== p[4])) return { success: true, meta: { changes: 0 } };
+        applySet(row, sql, p);
+        return { success: true, meta: { changes: 1 } };
+      }
+      if (sql.includes("SET deleted_at = ?") && !sql.includes("json_each(projects.gallery)")) {
+        // replace soft-delete-old: [now,marker,oldId,marker]
+        const row = this.media.find((r) => r.id === p[2]);
+        if (!row || row.deleted_at || row.updated_at !== p[3]) return { success: true, meta: { changes: 0 } };
         applySet(row, sql, p);
         return { success: true, meta: { changes: 1 } };
       }
@@ -246,14 +269,39 @@ class FakeDB {
     }
     if (sql.startsWith("UPDATE projects") && sql.includes("status = 'draft'") && sql.includes("deleted_at = ?")) {
       const row = this.projects.find((r) => r.id === p[1]);
-      if (!row || row.deleted_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      if (!row || row.deleted_at !== p[2] || row.updated_at !== p[3]) return { success: true, meta: { changes: 0 } };
       applySet(row, sql, p);
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE projects") && sql.includes("SET updated_at = ?") && sql.includes("AND updated_at = ?")) {
       const row = this.projects.find((r) => r.id === p[1]);
-      if (!row || row.deleted_at || row.updated_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      const deletedOk = sql.includes("AND deleted_at = ?") ? row && row.deleted_at === p[3] : row && !row.deleted_at;
+      if (!row || !deletedOk || row.updated_at !== p[2]) return { success: true, meta: { changes: 0 } };
       row.updated_at = p[0];
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE projects") && sql.includes("AND status = ? AND updated_at = ?")) {
+      const n = setBindCount(sql);
+      const row = this.projects.find((r) => r.id === p[n]);
+      if (!row || row.deleted_at || row.status !== p[n + 1] || row.updated_at !== p[n + 2] || (row.published_at ?? null) !== (p[n + 3] ?? null)) return { success: true, meta: { changes: 0 } };
+      applySet(row, sql, p);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE projects") && sql.includes("AND slug = ?")) {
+      const n = setBindCount(sql);
+      const row = this.projects.find((r) => r.id === p[n]);
+      if (!row || row.deleted_at || row.updated_at !== p[n + 1]) return { success: true, meta: { changes: 0 } };
+      const casCols = setCols(sql).filter((c) => c !== "updated_at");
+      for (let i = 0; i < casCols.length; i++) {
+        if ((row[casCols[i]] ?? null) !== (p[n + 2 + i] ?? null)) return { success: true, meta: { changes: 0 } };
+      }
+      applySet(row, sql, p);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE projects") && sql.includes("updated_at = ? AND status = ?")) {
+      const row = this.projects.find((r) => r.id === p[2]);
+      if (!row || row.deleted_at || row.updated_at !== p[3] || row.status !== p[4]) return { success: true, meta: { changes: 0 } };
+      applySet(row, sql, p);
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE projects")) {
@@ -265,14 +313,39 @@ class FakeDB {
     }
     if (sql.startsWith("UPDATE articles") && sql.includes("status = 'draft'") && sql.includes("deleted_at = ?")) {
       const row = this.articles.find((r) => r.id === p[1]);
-      if (!row || row.deleted_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      if (!row || row.deleted_at !== p[2] || row.updated_at !== p[3]) return { success: true, meta: { changes: 0 } };
       applySet(row, sql, p);
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE articles") && sql.includes("SET updated_at = ?") && sql.includes("AND updated_at = ?")) {
       const row = this.articles.find((r) => r.id === p[1]);
-      if (!row || row.deleted_at || row.updated_at !== p[2]) return { success: true, meta: { changes: 0 } };
+      const deletedOk = sql.includes("AND deleted_at = ?") ? row && row.deleted_at === p[3] : row && !row.deleted_at;
+      if (!row || !deletedOk || row.updated_at !== p[2]) return { success: true, meta: { changes: 0 } };
       row.updated_at = p[0];
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE articles") && sql.includes("AND status = ? AND updated_at = ?")) {
+      const n = setBindCount(sql);
+      const row = this.articles.find((r) => r.id === p[n]);
+      if (!row || row.deleted_at || row.status !== p[n + 1] || row.updated_at !== p[n + 2] || (row.published_at ?? null) !== (p[n + 3] ?? null)) return { success: true, meta: { changes: 0 } };
+      applySet(row, sql, p);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE articles") && sql.includes("AND slug = ?")) {
+      const n = setBindCount(sql);
+      const row = this.articles.find((r) => r.id === p[n]);
+      if (!row || row.deleted_at || row.updated_at !== p[n + 1]) return { success: true, meta: { changes: 0 } };
+      const casCols = setCols(sql).filter((c) => c !== "updated_at");
+      for (let i = 0; i < casCols.length; i++) {
+        if ((row[casCols[i]] ?? null) !== (p[n + 2 + i] ?? null)) return { success: true, meta: { changes: 0 } };
+      }
+      applySet(row, sql, p);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE articles") && sql.includes("updated_at = ? AND status = ?")) {
+      const row = this.articles.find((r) => r.id === p[2]);
+      if (!row || row.deleted_at || row.updated_at !== p[3] || row.status !== p[4]) return { success: true, meta: { changes: 0 } };
+      applySet(row, sql, p);
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.startsWith("UPDATE articles")) {
@@ -525,6 +598,9 @@ class FakeR2 {
   }
   async put(key, body, opts = {}) {
     if (this.failPut) throw new Error("simulated R2 put failure");
+    // Faithful create-only emulation: onlyIf etagDoesNotMatch "*" resolves
+    // null and stores nothing when the key already exists.
+    if (opts?.onlyIf?.etagDoesNotMatch === "*" && this.objects.has(key)) return null;
     const bytes = body instanceof Uint8Array ? Uint8Array.from(body) : new Uint8Array(await new Response(body).arrayBuffer());
     this.objects.set(key, {
       bytes,
@@ -548,6 +624,22 @@ class FakeR2 {
     this.deletes += 1;
     this.objects.delete(key);
     return {};
+  }
+  async head(key) {
+    const entry = this.objects.get(key);
+    if (!entry) return null;
+    return { key, size: entry.bytes.byteLength, etag: entry.etag, uploaded: entry.uploaded ?? null, httpMetadata: { contentType: entry.contentType } };
+  }
+  async list({ limit = 1000, cursor } = {}) {
+    const keys = [...this.objects.keys()].sort();
+    const start = cursor ? Number.parseInt(cursor, 10) || 0 : 0;
+    const slice = keys.slice(start, start + limit);
+    const end = start + slice.length;
+    return {
+      objects: slice.map((key) => ({ key, size: this.objects.get(key).bytes.byteLength, uploaded: this.objects.get(key).uploaded ?? null })),
+      truncated: end < keys.length,
+      cursor: end < keys.length ? String(end) : null,
+    };
   }
 }
 

@@ -754,22 +754,46 @@ export async function handlePatchAdminProject(request, env, params) {
   await assertRefsValid(db, coverId || null, galleryIds);
 
   const now = nowSeconds();
+  // Conditional update (complete remediation): marker write + CAS on
+  // updated_at and every pre-read field value, so a concurrent writer that
+  // committed in between (including same-second, via the all-field values)
+  // makes this update apply zero rows and write no audit; the loser reloads
+  // to a deterministic 404/409 instead of overwriting newer values.
+  const marker = cmsAuditMarkerTimestamp(now);
   const stmt = db
     .prepare(
-      `UPDATE projects SET slug = ?, title = ?, summary = ?, description = ?, technologies = ?, category = ?, links = ?, cover_media_id = ?, gallery = ?, sort_order = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE projects SET slug = ?, title = ?, summary = ?, description = ?, technologies = ?, category = ?, links = ?, cover_media_id = ?, gallery = ?, sort_order = ?, updated_at = ?
+       WHERE id = ? AND deleted_at IS NULL AND updated_at = ?
+         AND slug = ? AND title = ? AND summary = ? AND description = ? AND technologies = ? AND category = ? AND links = ? AND cover_media_id IS ? AND gallery = ? AND sort_order = ?`,
     )
-    .bind(merged.slug, merged.title, merged.summary, merged.description, merged.technologies, merged.category, merged.links, merged.cover_media_id, merged.gallery, merged.sort_order, now, id);
+    .bind(
+      merged.slug, merged.title, merged.summary, merged.description, merged.technologies, merged.category, merged.links, merged.cover_media_id, merged.gallery, merged.sort_order, marker,
+      id, row.updated_at,
+      row.slug, row.title, row.summary, row.description, row.technologies, row.category, row.links, row.cover_media_id, row.gallery, row.sort_order,
+    );
+  const audit = cmsConditionalAuditStatement(db, {
+    actorUserId: session.user_id,
+    action: "project_updated",
+    targetType: "project",
+    targetId: id,
+    metadata: { fields: parsed.provided },
+    conditionSql: "EXISTS (SELECT 1 FROM projects WHERE id = ? AND deleted_at IS NULL AND updated_at = ?)",
+    conditionBinds: [id, marker],
+  });
+  const restoreMarker = db
+    .prepare("UPDATE projects SET updated_at = ? WHERE id = ? AND updated_at = ? AND deleted_at IS NULL")
+    .bind(now, id, marker);
+  let results;
   try {
-    await commitWithAudit(db, stmt, cmsAuditStatement(db, {
-      actorUserId: session.user_id,
-      action: "project_updated",
-      targetType: "project",
-      targetId: id,
-      metadata: { fields: parsed.provided },
-    }));
+    results = await commitWithAudit(db, stmt, audit, restoreMarker);
   } catch (error) {
     if (isSlugConflict(error)) throw new ApiError(409, "slug_taken");
     throw error;
+  }
+  if (!batchTripleApplied(results)) {
+    const current = await getProjectRow(db, id);
+    if (!current || (current.deleted_at !== null && current.deleted_at !== undefined)) throw new ApiError(404, "not_found");
+    throw new ApiError(409, "conflict");
   }
   const [project] = await projectViews(db, [await getProjectRow(db, id)]);
   return jsonResponse(200, { project });
@@ -789,16 +813,33 @@ async function projectTransition(request, env, params, toStatus, action) {
     throw new ApiError(409, "invalid_status_transition");
   }
   const now = nowSeconds();
+  // Conditional transition: CAS on the pre-read status/updated_at/
+  // published_at plus the marker triple, so a concurrent transition,
+  // soft-delete, restore or patch committing in between makes this apply
+  // zero rows with no audit; double transitions cannot both succeed.
+  const marker = cmsAuditMarkerTimestamp(now);
+  const cas = "WHERE id = ? AND deleted_at IS NULL AND status = ? AND updated_at = ? AND published_at IS ?";
   const stmt = toStatus === "published"
-    ? db.prepare("UPDATE projects SET status = 'published', published_at = ?, updated_at = ? WHERE id = ?").bind(row.published_at ?? now, now, id)
-    : db.prepare("UPDATE projects SET status = ?, updated_at = ? WHERE id = ?").bind(toStatus, now, id);
-  await commitWithAudit(db, stmt, cmsAuditStatement(db, {
+    ? db.prepare(`UPDATE projects SET status = 'published', published_at = ?, updated_at = ? ${cas}`).bind(row.published_at ?? now, marker, id, from, row.updated_at, row.published_at ?? null)
+    : db.prepare(`UPDATE projects SET status = ?, updated_at = ? ${cas}`).bind(toStatus, marker, id, from, row.updated_at, row.published_at ?? null);
+  const audit = cmsConditionalAuditStatement(db, {
     actorUserId: session.user_id,
     action,
     targetType: "project",
     targetId: id,
     metadata: { from, to: toStatus },
-  }));
+    conditionSql: "EXISTS (SELECT 1 FROM projects WHERE id = ? AND deleted_at IS NULL AND updated_at = ?)",
+    conditionBinds: [id, marker],
+  });
+  const restoreMarker = db
+    .prepare("UPDATE projects SET updated_at = ? WHERE id = ? AND updated_at = ? AND deleted_at IS NULL")
+    .bind(now, id, marker);
+  const results = await commitWithAudit(db, stmt, audit, restoreMarker);
+  if (!batchTripleApplied(results)) {
+    const current = await getProjectRow(db, id);
+    if (!current || (current.deleted_at !== null && current.deleted_at !== undefined)) throw new ApiError(404, "not_found");
+    throw new ApiError(409, "conflict");
+  }
   const [project] = await projectViews(db, [await getProjectRow(db, id)]);
   return jsonResponse(200, { project });
 }
@@ -820,17 +861,35 @@ export async function handleSoftDeleteAdminProject(request, env, params) {
   const id = adminId(params);
   const row = await loadProjectLive(db, id);
   const now = nowSeconds();
-  await commitWithAudit(
+  // Conditional soft-delete (complete remediation): CAS on deleted_at/
+  // updated_at/status plus the marker triple. A concurrent deleter wins
+  // alone (loser reloads to 404 with no duplicate audit), a row purged in
+  // between yields 404 (never a false 200 + audit), and a stale delete
+  // cannot re-delete a just-restored row (updated_at/status moved).
+  const marker = cmsAuditMarkerTimestamp(now);
+  const results = await commitWithAudit(
     db,
-    db.prepare("UPDATE projects SET deleted_at = ?, updated_at = ? WHERE id = ?").bind(now, now, id),
-    cmsAuditStatement(db, {
+    db
+      .prepare("UPDATE projects SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL AND updated_at = ? AND status = ?")
+      .bind(now, marker, id, row.updated_at, row.status),
+    cmsConditionalAuditStatement(db, {
       actorUserId: session.user_id,
       action: "project_soft_deleted",
       targetType: "project",
       targetId: id,
       metadata: { from_status: row.status },
+      conditionSql: "EXISTS (SELECT 1 FROM projects WHERE id = ? AND deleted_at = ? AND updated_at = ?)",
+      conditionBinds: [id, now, marker],
     }),
+    db
+      .prepare("UPDATE projects SET updated_at = ? WHERE id = ? AND updated_at = ? AND deleted_at = ?")
+      .bind(now, id, marker, now),
   );
+  if (!batchTripleApplied(results)) {
+    const current = await getProjectRow(db, id);
+    if (!current || (current.deleted_at !== null && current.deleted_at !== undefined)) throw new ApiError(404, "not_found");
+    throw new ApiError(409, "conflict");
+  }
   return jsonResponse(200, { ok: true });
 }
 
@@ -861,8 +920,8 @@ export async function handleRestoreAdminProject(request, env, params) {
   const results = await commitWithAudit(
     db,
     db
-      .prepare("UPDATE projects SET deleted_at = NULL, status = 'draft', updated_at = ? WHERE id = ? AND deleted_at = ?")
-      .bind(marker, id, row.deleted_at),
+      .prepare("UPDATE projects SET deleted_at = NULL, status = 'draft', updated_at = ? WHERE id = ? AND deleted_at = ? AND updated_at = ?")
+      .bind(marker, id, row.deleted_at, row.updated_at),
     cmsConditionalAuditStatement(db, {
       actorUserId: session.user_id,
       action: "project_restored",
@@ -905,8 +964,8 @@ export async function handlePurgeAdminProject(request, env, params) {
   await consumeStepUp(db, session);
 
   const stmt = db
-    .prepare("DELETE FROM projects WHERE id = ? AND deleted_at IS NOT NULL")
-    .bind(id);
+    .prepare("DELETE FROM projects WHERE id = ? AND deleted_at = ? AND updated_at = ?")
+    .bind(id, row.deleted_at, row.updated_at);
   const audit = cmsConditionalAuditStatement(db, {
     actorUserId: session.user_id,
     action: "project_purged",
@@ -926,7 +985,7 @@ export async function handlePurgeAdminProject(request, env, params) {
   const results = await commitWithAudit(db, stmt, audit);
   if (!batchPairApplied(results)) {
     const current = await getProjectRow(db, id);
-    if (!current && results?.[1]?.meta?.changes === 1) return jsonResponse(200, { ok: true });
+    // No loser-200 fallback: only the DELETE+audit winner may succeed.
     if (!current) throw new ApiError(409, "conflict");
     if (current.deleted_at === null || current.deleted_at === undefined) throw new ApiError(409, "not_soft_deleted");
     throw new ApiError(409, "conflict");
@@ -1045,22 +1104,46 @@ export async function handlePatchAdminArticle(request, env, params) {
   await assertRefsValid(db, coverId || null, []);
 
   const now = nowSeconds();
+  // Conditional update (complete remediation): marker write + CAS on
+  // updated_at and every pre-read field value (nullable columns via IS),
+  // so concurrent writers — including same-second ones — cannot be
+  // silently overwritten; the loser reloads to a deterministic 404/409
+  // and writes no audit.
+  const marker = cmsAuditMarkerTimestamp(now);
   const stmt = db
     .prepare(
-      `UPDATE articles SET slug = ?, title = ?, excerpt = ?, body = ?, categories = ?, cover_media_id = ?, published_at = ?, seo_title = ?, seo_description = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE articles SET slug = ?, title = ?, excerpt = ?, body = ?, categories = ?, cover_media_id = ?, published_at = ?, seo_title = ?, seo_description = ?, updated_at = ?
+       WHERE id = ? AND deleted_at IS NULL AND updated_at = ?
+         AND slug = ? AND title = ? AND excerpt = ? AND body = ? AND categories = ? AND cover_media_id IS ? AND published_at IS ? AND seo_title IS ? AND seo_description IS ?`,
     )
-    .bind(merged.slug, merged.title, merged.excerpt, merged.body, merged.categories, merged.cover_media_id, merged.published_at, merged.seo_title, merged.seo_description, now, id);
+    .bind(
+      merged.slug, merged.title, merged.excerpt, merged.body, merged.categories, merged.cover_media_id, merged.published_at, merged.seo_title, merged.seo_description, marker,
+      id, row.updated_at,
+      row.slug, row.title, row.excerpt, row.body, row.categories, row.cover_media_id, row.published_at, row.seo_title, row.seo_description,
+    );
+  const audit = cmsConditionalAuditStatement(db, {
+    actorUserId: session.user_id,
+    action: "article_updated",
+    targetType: "article",
+    targetId: id,
+    metadata: { fields: parsed.provided },
+    conditionSql: "EXISTS (SELECT 1 FROM articles WHERE id = ? AND deleted_at IS NULL AND updated_at = ?)",
+    conditionBinds: [id, marker],
+  });
+  const restoreMarker = db
+    .prepare("UPDATE articles SET updated_at = ? WHERE id = ? AND updated_at = ? AND deleted_at IS NULL")
+    .bind(now, id, marker);
+  let results;
   try {
-    await commitWithAudit(db, stmt, cmsAuditStatement(db, {
-      actorUserId: session.user_id,
-      action: "article_updated",
-      targetType: "article",
-      targetId: id,
-      metadata: { fields: parsed.provided },
-    }));
+    results = await commitWithAudit(db, stmt, audit, restoreMarker);
   } catch (error) {
     if (isSlugConflict(error)) throw new ApiError(409, "slug_taken");
     throw error;
+  }
+  if (!batchTripleApplied(results)) {
+    const current = await getArticleRow(db, id);
+    if (!current || (current.deleted_at !== null && current.deleted_at !== undefined)) throw new ApiError(404, "not_found");
+    throw new ApiError(409, "conflict");
   }
   const [article] = await articleViews(db, [await getArticleRow(db, id)]);
   return jsonResponse(200, { article });
@@ -1080,16 +1163,33 @@ async function articleTransition(request, env, params, toStatus, action) {
     throw new ApiError(409, "invalid_status_transition");
   }
   const now = nowSeconds();
+  // Conditional transition (complete remediation): CAS on the pre-read
+  // status/updated_at/published_at plus the marker triple — concurrent
+  // transitions, deletes, restores or patches committing in between make
+  // this apply zero rows with no audit.
+  const marker = cmsAuditMarkerTimestamp(now);
+  const cas = "WHERE id = ? AND deleted_at IS NULL AND status = ? AND updated_at = ? AND published_at IS ?";
   const stmt = toStatus === "published"
-    ? db.prepare("UPDATE articles SET status = 'published', published_at = ?, updated_at = ? WHERE id = ?").bind(row.published_at ?? now, now, id)
-    : db.prepare("UPDATE articles SET status = ?, updated_at = ? WHERE id = ?").bind(toStatus, now, id);
-  await commitWithAudit(db, stmt, cmsAuditStatement(db, {
+    ? db.prepare(`UPDATE articles SET status = 'published', published_at = ?, updated_at = ? ${cas}`).bind(row.published_at ?? now, marker, id, from, row.updated_at, row.published_at ?? null)
+    : db.prepare(`UPDATE articles SET status = ?, updated_at = ? ${cas}`).bind(toStatus, marker, id, from, row.updated_at, row.published_at ?? null);
+  const audit = cmsConditionalAuditStatement(db, {
     actorUserId: session.user_id,
     action,
     targetType: "article",
     targetId: id,
     metadata: { from, to: toStatus },
-  }));
+    conditionSql: "EXISTS (SELECT 1 FROM articles WHERE id = ? AND deleted_at IS NULL AND updated_at = ?)",
+    conditionBinds: [id, marker],
+  });
+  const restoreMarker = db
+    .prepare("UPDATE articles SET updated_at = ? WHERE id = ? AND updated_at = ? AND deleted_at IS NULL")
+    .bind(now, id, marker);
+  const results = await commitWithAudit(db, stmt, audit, restoreMarker);
+  if (!batchTripleApplied(results)) {
+    const current = await getArticleRow(db, id);
+    if (!current || (current.deleted_at !== null && current.deleted_at !== undefined)) throw new ApiError(404, "not_found");
+    throw new ApiError(409, "conflict");
+  }
   const [article] = await articleViews(db, [await getArticleRow(db, id)]);
   return jsonResponse(200, { article });
 }
@@ -1111,17 +1211,33 @@ export async function handleSoftDeleteAdminArticle(request, env, params) {
   const id = adminId(params);
   const row = await loadArticleLive(db, id);
   const now = nowSeconds();
-  await commitWithAudit(
+  // Conditional soft-delete (complete remediation), mirroring projects:
+  // CAS on deleted_at/updated_at/status plus the marker triple; losers
+  // reload to deterministic 404/409 with no duplicate or spurious audit.
+  const marker = cmsAuditMarkerTimestamp(now);
+  const results = await commitWithAudit(
     db,
-    db.prepare("UPDATE articles SET deleted_at = ?, updated_at = ? WHERE id = ?").bind(now, now, id),
-    cmsAuditStatement(db, {
+    db
+      .prepare("UPDATE articles SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL AND updated_at = ? AND status = ?")
+      .bind(now, marker, id, row.updated_at, row.status),
+    cmsConditionalAuditStatement(db, {
       actorUserId: session.user_id,
       action: "article_soft_deleted",
       targetType: "article",
       targetId: id,
       metadata: { from_status: row.status },
+      conditionSql: "EXISTS (SELECT 1 FROM articles WHERE id = ? AND deleted_at = ? AND updated_at = ?)",
+      conditionBinds: [id, now, marker],
     }),
+    db
+      .prepare("UPDATE articles SET updated_at = ? WHERE id = ? AND updated_at = ? AND deleted_at = ?")
+      .bind(now, id, marker, now),
   );
+  if (!batchTripleApplied(results)) {
+    const current = await getArticleRow(db, id);
+    if (!current || (current.deleted_at !== null && current.deleted_at !== undefined)) throw new ApiError(404, "not_found");
+    throw new ApiError(409, "conflict");
+  }
   return jsonResponse(200, { ok: true });
 }
 
@@ -1146,8 +1262,8 @@ export async function handleRestoreAdminArticle(request, env, params) {
   const results = await commitWithAudit(
     db,
     db
-      .prepare("UPDATE articles SET deleted_at = NULL, status = 'draft', updated_at = ? WHERE id = ? AND deleted_at = ?")
-      .bind(marker, id, row.deleted_at),
+      .prepare("UPDATE articles SET deleted_at = NULL, status = 'draft', updated_at = ? WHERE id = ? AND deleted_at = ? AND updated_at = ?")
+      .bind(marker, id, row.deleted_at, row.updated_at),
     cmsConditionalAuditStatement(db, {
       actorUserId: session.user_id,
       action: "article_restored",
@@ -1183,8 +1299,8 @@ export async function handlePurgeAdminArticle(request, env, params) {
   await consumeStepUp(db, session);
 
   const stmt = db
-    .prepare("DELETE FROM articles WHERE id = ? AND deleted_at IS NOT NULL")
-    .bind(id);
+    .prepare("DELETE FROM articles WHERE id = ? AND deleted_at = ? AND updated_at = ?")
+    .bind(id, row.deleted_at, row.updated_at);
   const audit = cmsConditionalAuditStatement(db, {
     actorUserId: session.user_id,
     action: "article_purged",
@@ -1201,7 +1317,7 @@ export async function handlePurgeAdminArticle(request, env, params) {
   const results = await commitWithAudit(db, stmt, audit);
   if (!batchPairApplied(results)) {
     const current = await getArticleRow(db, id);
-    if (!current && results?.[1]?.meta?.changes === 1) return jsonResponse(200, { ok: true });
+    // No loser-200 fallback: only the DELETE+audit winner may succeed.
     if (!current) throw new ApiError(409, "conflict");
     if (current.deleted_at === null || current.deleted_at === undefined) throw new ApiError(409, "not_soft_deleted");
     throw new ApiError(409, "conflict");
@@ -1255,29 +1371,55 @@ export async function handlePatchAdminSiteContent(request, env, params) {
   const body = await readJsonBody(request, { maxBytes: SITE_CONTENT_BODY_MAX_BYTES });
   const fields = Object.create(null); // F3: safe own-property handling
   for (const bodyKey of Object.keys(body)) {
-    if (bodyKey !== "value" && bodyKey !== "lang") fields[bodyKey] = "unknown_field";
+    if (bodyKey !== "value" && bodyKey !== "lang" && bodyKey !== "expected_updated_at") fields[bodyKey] = "unknown_field";
   }
   const lang = body.lang === undefined ? "en" : body.lang;
   if (lang !== "en") throw new ApiError(400, "invalid_lang");
   const value = cleanText(body.value, { min: 0, max: def.maxLength, multiline: def.multiline });
   if (value === null) fields.value = "invalid";
   else if (def.format === "email" && value !== "" && !EMAIL_RE.test(value)) fields.value = "invalid";
+  // Optimistic-concurrency token from the editor's loaded entry: null when
+  // the key had no stored row, else the row's updated_at at load time. A
+  // stale editor therefore loses deterministically instead of silently
+  // overwriting a newer value (complete remediation).
+  const expected = body.expected_updated_at;
+  const expectedValid =
+    Object.hasOwn(body, "expected_updated_at") &&
+    (expected === null || (Number.isSafeInteger(expected) && expected > 0));
+  if (!expectedValid) fields.expected_updated_at = "invalid";
   if (Object.keys(fields).length > 0) throw invalidFields(fields);
 
   const now = nowSeconds();
-  const stmt = db
-    .prepare(
-      `INSERT INTO site_content (key, lang, value, updated_at) VALUES (?, ?, ?, ?)
-       ON CONFLICT(key, lang) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-    )
-    .bind(key, "en", value, now);
-  await commitWithAudit(db, stmt, cmsAuditStatement(db, {
+  const marker = cmsAuditMarkerTimestamp(now);
+  const audit = cmsConditionalAuditStatement(db, {
     actorUserId: session.user_id,
     action: "site_content_updated",
     targetType: "site_content",
     targetId: null,
     metadata: { key, length: cpLen(value) },
-  }));
+    conditionSql: "EXISTS (SELECT 1 FROM site_content WHERE key = ? AND lang = 'en' AND updated_at = ?)",
+    conditionBinds: [key, marker],
+  });
+  const restoreMarker = db
+    .prepare("UPDATE site_content SET updated_at = ? WHERE key = ? AND lang = 'en' AND updated_at = ?")
+    .bind(now, key, marker);
+  let results;
+  if (expected === null) {
+    // Create-only branch: inserts only while no row exists for the key.
+    const insertStmt = db
+      .prepare(
+        `INSERT INTO site_content (key, lang, value, updated_at)
+         SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM site_content WHERE key = ? AND lang = 'en')`,
+      )
+      .bind(key, "en", value, marker, key);
+    results = await commitWithAudit(db, insertStmt, audit, restoreMarker);
+  } else {
+    const updateStmt = db
+      .prepare("UPDATE site_content SET value = ?, updated_at = ? WHERE key = ? AND lang = 'en' AND updated_at = ?")
+      .bind(value, marker, key, expected);
+    results = await commitWithAudit(db, updateStmt, audit, restoreMarker);
+  }
+  if (!batchTripleApplied(results)) throw new ApiError(409, "conflict");
   return jsonResponse(200, {
     entry: { key, lang: "en", value, updated_at: now, group: def.group, maxLength: def.maxLength, multiline: def.multiline },
   });

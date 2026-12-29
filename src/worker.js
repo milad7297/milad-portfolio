@@ -39,7 +39,9 @@ import {
 import {
   handleGetAdminMedia,
   handleGetAdminMediaContent,
+  handleDeleteMediaOrphan,
   handleListAdminMedia,
+  handleListMediaOrphans,
   handlePatchAdminMedia,
   handlePublicMedia,
   handlePurgeAdminMedia,
@@ -134,6 +136,8 @@ const ROUTES = [
   ["GET", /^\/api\/admin\/audit-log$/, (request, env) => handleListAdminAuditLog(request, env)],
 
   ["GET", /^\/api\/admin\/media$/, (request, env) => handleListAdminMedia(request, env)],
+  ["GET", /^\/api\/admin\/media\/orphans$/, (request, env) => handleListMediaOrphans(request, env)],
+  ["DELETE", /^\/api\/admin\/media\/orphans$/, (request, env) => handleDeleteMediaOrphan(request, env)],
   ["POST", /^\/api\/admin\/media$/, (request, env) => handleUploadMedia(request, env)],
   ["GET", /^\/api\/admin\/media\/(\d+)\/content$/, (request, env, params) => handleGetAdminMediaContent(request, env, params)],
   ["GET", /^\/api\/admin\/media\/(\d+)$/, (request, env, params) => handleGetAdminMedia(request, env, params)],
