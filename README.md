@@ -56,8 +56,12 @@ additionally require a passkey step-up.
 **Status:** implemented and locally tested (unit suite in `package.json`;
 Wrangler-local D1 checks; integration checks). It has **not** been deployed
 by this change: no remote database was migrated and no remote Worker was
-updated. The homepage (`public/index.html`) is still static and does not
-consume the public CMS APIs yet. See `docs/cms-operations.md` for
+updated. The homepage (`public/index.html`) now consumes the public CMS
+APIs: published projects render into the existing work-row design (with
+CMS cover images) and site-content strings fill their existing elements,
+all with the hardcoded content kept as fallback. Articles remain
+API-only backend content and are deliberately neither fetched nor
+rendered by the homepage (no Articles section was added). See `docs/cms-operations.md` for
 architecture, the image workflow, environment variables,
 staging/production prerequisites, deployment, backup/restore, rollback, and
 known limitations — read it before deploying.

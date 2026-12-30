@@ -40,12 +40,25 @@ Phase 0 specification set that defined the contracts implemented here.
   `textContent`/`createElement` (no `innerHTML`), session/CSRF tokens live in
   memory only. Panels: Messages, Projects, Articles, Media library, Site
   content, Audit log, Security (passkeys/recovery codes).
-- **Homepage** (`public/index.html`) is still static HTML. It does **not**
-  consume the CMS public APIs yet (its only fetches are the contact form POST
-  and Three.js internals). The backend serves published content at
-  `/api/public/projects`, `/api/public/articles`, `/api/public/site-content`,
-  but wiring the homepage to them is a separate owner-approved change — see
-  "Known limitations".
+- **Homepage** (`public/index.html`) consumes the CMS public APIs
+  (`/api/public/projects` and `/api/public/site-content`) from a small
+  inline script at the end of
+  `<body>`; the existing design is unchanged and no section was added.
+  Each endpoint is fetched independently with a 6s `AbortController`
+  timeout, so one failure never blocks the others, and every source keeps
+  its hardcoded fallback when data is missing/invalid. Projects render as
+  the existing `.work-row` accordion (title, summary, category/year,
+  description, tech tags, validated links) with CMS cover images via one
+  `.work-cover` CSS rule (same-origin asset paths or https URLs only;
+  broken images remove themselves). Rows open via a JS-measured
+  max-height (same .55s transition), so long descriptions are never
+  clipped. Site content applies by element id
+  via `textContent` only — never markup — with `white-space: pre-wrap` on
+  the `*_intro` fields (`heroIntro`, `skillsIntro`, `projectsIntro`) and
+  the complete `profile_role` string rendered as plain text (E3).
+  Articles are **API-only by design (E1)**: the homepage deliberately
+  does not fetch or render them, and no Articles section exists.
+  Covered by `tests/unit/homepage-cms.test.mjs`.
 
 ## Authorization and safety invariants
 
@@ -291,11 +304,16 @@ staging verification on the remote database (see below).
 
 ## Known limitations and residual risks
 
-- **Homepage is static**: public CMS APIs are implemented and tested, but
-  `public/index.html` does not render from them yet. CMS content edited in
-  `/admin` will not appear on the homepage until an owner-approved frontend
-  integration replaces the static sections. This is the main remaining
-  product gap.
+- **Homepage CMS rendering is partial by design**: projects and
+  site-content render from the public APIs with hardcoded fallbacks (the
+  integration needs JavaScript; `<noscript>` keeps the static page).
+  Articles remain API-only backend content and are not fetched by the
+  homepage (E1, no homepage section); project gallery images are not
+  shown on the homepage (covers only), and site-content
+  keys without a clean existing element (`site_tagline`,
+  `profile_location`, plus the nav brand role) stay static. Opening a
+  CMS row is the only new interaction; it reuses the existing accordion
+  styles.
 - No automatic purge/expiry job: soft-deleted media becomes purgeable after
   30 days but stays until an admin purges it (step-up). No cron in v1.
 - No EXIF stripping; only register images cleared for publication.
