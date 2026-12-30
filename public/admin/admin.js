@@ -522,9 +522,11 @@ function textToLinks(text) {
   return links;
 }
 
-function isoToLocalInput(iso) {
-  if (!iso) return "";
-  const date = new Date(iso);
+function isoToLocalInput(value) {
+  if (value === null || value === undefined || value === "") return "";
+  // The API returns published_at as Unix epoch seconds; numeric values must
+  // be scaled to milliseconds or they collapse into January 1970.
+  const date = typeof value === "number" ? new Date(value * 1000) : new Date(value);
   if (Number.isNaN(date.getTime())) return "";
   const pad = (n) => String(n).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
@@ -938,16 +940,18 @@ async function previewArticle() {
   setButtonsBusy(ARTICLE_ACTION_BTNS, true);
   try {
     const data = await cmsMutate(`/api/admin/articles/${id}/preview`, "POST", {});
+    const article = data?.article ?? {};
     const box = $("articlePreviewBody");
     box.replaceChildren();
     const lines = [
-      `Title: ${data.title || ""}`,
-      `Slug: ${data.slug || ""}`,
-      `Excerpt: ${data.excerpt || ""}`,
+      `Title: ${article.title || ""}`,
+      `Slug: ${article.slug || ""}`,
+      `Excerpt: ${article.excerpt || ""}`,
+      `Categories: ${(article.categories || []).join(", ")}`,
       "",
-      data.body || "",
+      article.body || "",
     ];
-    if (data.cover) lines.push("", `Cover alt text: ${data.cover.alt || ""}`);
+    if (article.cover) lines.push("", `Cover alt text: ${article.cover.alt || ""}`);
     box.textContent = lines.join("\n");
     $("articlePreview").hidden = false;
   } catch (error) {

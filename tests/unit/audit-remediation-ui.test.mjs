@@ -405,3 +405,87 @@ test("stale media selection: 404 on open closes the detail and refreshes the lis
   assert.match(ui.el("mediaError").textContent, /no longer exists/);
   assert.ok(ui.requests.some((r) => r.method === "GET" && r.path.startsWith("/api/admin/media?")), "list refreshed");
 });
+
+test("article published_at: epoch seconds fill the editor and round-trip without becoming a 1970 date", async () => {
+  const ui = await makeAdminUi(({ path }) => {
+    const init = defaultInitRoutes({ path });
+    if (init) return init;
+    return jsonResponse(404, { error: "not_found" });
+  });
+
+  // 2030-01-01T00:00:00Z as Unix epoch seconds, exactly as the server returns it.
+  const epochSeconds = 1893456000;
+  const pad = (n) => String(n).padStart(2, "0");
+  const expectedDate = new Date(epochSeconds * 1000);
+  const expectedInput =
+    `${expectedDate.getFullYear()}-${pad(expectedDate.getMonth() + 1)}-${pad(expectedDate.getDate())}` +
+    `T${pad(expectedDate.getHours())}:${pad(expectedDate.getMinutes())}`;
+
+  ui.sandbox.fillArticleForm({
+    slug: "scheduled",
+    title: "Scheduled",
+    excerpt: "",
+    body: "Body",
+    categories: ["Tech"],
+    cover_media_id: null,
+    published_at: epochSeconds,
+    seo_title: "",
+    seo_description: "",
+  });
+
+  assert.equal(ui.el("aPublishedAt").value, expectedInput, "editor shows the scheduled local date/time");
+  assert.ok(!ui.el("aPublishedAt").value.startsWith("1970"), "epoch seconds are not misread as milliseconds");
+
+  const saved = ui.sandbox.readArticleForm();
+  assert.ok(saved.published_at, "saved payload carries a publication date");
+  const savedEpochSeconds = Math.floor(Date.parse(saved.published_at) / 1000);
+  assert.ok(
+    Math.abs(savedEpochSeconds - epochSeconds) < 60,
+    `saving does not shift the schedule (got ${saved.published_at})`,
+  );
+
+  // Null stays empty/null rather than becoming an epoch date.
+  ui.sandbox.fillArticleForm({ published_at: null });
+  assert.equal(ui.el("aPublishedAt").value, "");
+  assert.equal(ui.sandbox.readArticleForm().published_at, null);
+});
+
+test("article preview renders fields from the { article } response shape", async () => {
+  const ui = await makeAdminUi(({ path, method }) => {
+    const init = defaultInitRoutes({ path });
+    if (init) return init;
+    if (method === "POST" && path === "/api/admin/articles/42/preview") {
+      return jsonResponse(200, {
+        article: {
+          id: 42,
+          slug: "hello-world",
+          title: "Hello World",
+          excerpt: "Short excerpt",
+          body: "Body text here.",
+          categories: ["Tech", "Life"],
+          cover: { key: "media/cover.jpg", url: "/api/public/media/cover.jpg", alt: "Cover alt text" },
+          published_at: 1893456000,
+          seo_title: "",
+          seo_description: "",
+        },
+      });
+    }
+    return jsonResponse(404, { error: "not_found" });
+  });
+
+  ui.evalIn("cmsState.articles.editingId = 42");
+  await ui.sandbox.previewArticle();
+
+  assert.ok(
+    ui.requests.some((r) => r.method === "POST" && r.path === "/api/admin/articles/42/preview"),
+    "preview endpoint called",
+  );
+  const text = ui.el("articlePreviewBody").textContent;
+  assert.match(text, /Title: Hello World/);
+  assert.match(text, /Slug: hello-world/);
+  assert.match(text, /Excerpt: Short excerpt/);
+  assert.match(text, /Categories: Tech, Life/);
+  assert.match(text, /Body text here\./);
+  assert.match(text, /Cover alt text: Cover alt text/);
+  assert.equal(ui.el("articlePreview").hidden, false, "preview panel revealed");
+});
