@@ -151,7 +151,7 @@
           <textarea id="pDescription" rows="6" maxlength="10000"></textarea>
         </label>
         <label class="field">Technologies (comma-separated)
-          <input id="pTechnologies" type="text" placeholder="TypeScript, D1, R2">
+          <input id="pTechnologies" type="text" placeholder="TypeScript, D1, Workers">
         </label>
         <label class="field">Category
           <input id="pCategory" type="text" maxlength="60">
@@ -162,6 +162,7 @@
         <label class="field">Cover media ID (leave empty for none)
           <input id="pCoverId" type="number" min="1" step="1" placeholder="e.g. 12">
         </label>
+        <p class="muted small">Register the image in the Media library below first, then enter its ID here.</p>
         <label class="field">Gallery media IDs (comma-separated)
           <input id="pGalleryIds" type="text" placeholder="3, 4, 9">
         </label>
@@ -227,6 +228,7 @@
         <label class="field">Cover media ID (leave empty for none)
           <input id="aCoverId" type="number" min="1" step="1" placeholder="e.g. 12">
         </label>
+        <p class="muted small">Register the image in the Media library below first, then enter its ID here.</p>
         <label class="field">Publication date/time (optional; empty = no scheduled date)
           <input id="aPublishedAt" type="datetime-local">
         </label>
@@ -259,12 +261,13 @@
 
     <div class="panel" id="mediaPanel">
       <h2>Media library</h2>
+      <p class="muted small">Images are not uploaded here. To add an image: commit the file to the repository under <code>public/images/</code>, deploy, then register its path here (for example <code>/images/hero.jpg</code>). You can also register a validated <code>https://</code> image URL. Nothing is uploaded to storage from this panel, and repository files must be deployed before registering or the path will be rejected.</p>
       <div class="toolbar">
-        <input id="mediaFile" type="file" accept="image/jpeg,image/png,image/webp" aria-label="Choose image to upload">
-        <button class="btn btn-primary" id="mediaUploadBtn" type="button">Upload</button>
-        <span class="muted small" id="mediaUploadState"></span>
+        <input id="mediaSource" type="text" placeholder="/images/hero.jpg or https://example.com/hero.jpg" aria-label="Image path or URL to register">
+        <button class="btn btn-primary" id="mediaRegisterBtn" type="button">Register image</button>
+        <span class="muted small" id="mediaRegisterState"></span>
       </div>
-      <p class="muted small">JPEG, PNG, or WebP up to 10 MB. Files are stored privately and only served publicly when referenced by published content.</p>
+      <p class="muted small">JPEG, PNG, or WebP only. External URLs must be https and end in .jpg, .jpeg, .png, or .webp. Repository paths are public once deployed, so only register images that may be published.</p>
       <div class="toolbar">
         <input id="mediaSearch" type="search" placeholder="Search filename or key" aria-label="Search media">
         <select id="mediaTypeFilter" aria-label="Filter media by type">
@@ -305,18 +308,12 @@
           <button class="btn btn-danger" id="purgeMediaBtn" type="button">Permanently purge</button>
         </div>
         <div class="toolbar" id="replaceMediaBtnWrap">
-          <input id="mediaReplaceFile" type="file" accept="image/jpeg,image/png,image/webp" aria-label="Choose replacement image">
-          <button class="btn" id="replaceMediaBtn" type="button">Replace file everywhere</button>
+          <input id="mediaReplaceSource" type="text" placeholder="Replacement /images/... path or https://... URL" aria-label="Replacement image path or URL">
+          <button class="btn" id="replaceMediaBtn" type="button">Replace everywhere</button>
         </div>
+        <p class="muted small">Replacing registers the new source, repoints every project/article reference to it, and soft-deletes this record. The old image file itself is not deleted.</p>
         <p class="muted small" id="mediaMeta"></p>
       </div>
-      <h3>Orphaned files</h3>
-      <p class="muted small">Stored files with no media record (for example after a purge whose file delete failed). Deleting one requires passkey confirmation and re-checks that no record references it.</p>
-      <div class="toolbar">
-        <button class="btn" id="orphansLoadBtn" type="button">Load orphaned files</button>
-        <span class="muted small" id="orphansState"></span>
-      </div>
-      <div id="orphansList"></div>
     </div>
 
     <div class="panel" id="siteContentPanel">

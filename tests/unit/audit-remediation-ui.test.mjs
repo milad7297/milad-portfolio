@@ -145,7 +145,7 @@ test("L8: successful replace selects and displays the newly created media", asyn
   });
 
   ui.evalIn("cmsState.media.selectedId = 7");
-  ui.el("mediaReplaceFile").files = [{ name: "new.jpg" }];
+  ui.el("mediaReplaceSource").value = "/images/new.jpg";
   await ui.sandbox.replaceMedia();
 
   assert.equal(ui.evalIn("cmsState.media.selectedId"), 99, "selection moves to the new media id");
@@ -338,15 +338,12 @@ test("duplicate-submit guard: concurrent saveProject calls issue exactly one PAT
   assert.equal(ui.el("saveProjectBtn").disabled, false, "editor buttons re-enabled after save");
 });
 
-test("media purge partial completion (purged:true) is reported as partial and surfaces orphans", async () => {
+test("media purge: clean metadata-only success is reported as purged (no partial state)", async () => {
   const ui = await makeAdminUi(({ path, method }) => {
     const init = defaultInitRoutes({ path });
     if (init) return init;
-    if (method === "POST" && path === "/api/admin/media/7/purge") return jsonResponse(500, { error: "storage_error", purged: true });
+    if (method === "POST" && path === "/api/admin/media/7/purge") return jsonResponse(200, { ok: true });
     if (method === "GET" && path.startsWith("/api/admin/media?")) return jsonResponse(200, { media: [], total: 0, page: 1, pageSize: 25 });
-    if (method === "GET" && path === "/api/admin/media/orphans") {
-      return jsonResponse(200, { orphans: [{ key: "media/orphan-purge.jpg", size_bytes: 42, uploaded_at: null }], scanned: 1, truncated: false, cursor: null });
-    }
     return jsonResponse(404, { error: "not_found" });
   });
 
@@ -354,39 +351,34 @@ test("media purge partial completion (purged:true) is reported as partial and su
   ui.el("mediaDetail").hidden = false;
   await ui.sandbox.mediaTransition("purge");
 
-  assert.match(ui.el("mediaOk").textContent, /stored file could not be deleted/, "partial purge communicated honestly");
-  assert.doesNotMatch(ui.el("mediaOk").textContent, /purged permanently\./, "not reported as clean success");
+  assert.match(ui.el("mediaOk").textContent, /Media record purged permanently\./);
   assert.equal(ui.evalIn("cmsState.media.selectedId"), null, "selection cleared");
   assert.equal(ui.el("mediaDetail").hidden, true, "detail closed");
-  assert.ok(ui.requests.some((r) => r.method === "GET" && r.path === "/api/admin/media/orphans"), "orphans listed after partial purge");
-  assert.match(ui.el("orphansList").textContent, /media\/orphan-purge\.jpg/, "leftover object key visible");
+  assert.ok(!ui.requests.some((r) => r.path.includes("orphans")), "no orphan reconciliation requests exist");
 });
 
-test("orphan delete: confirms, sends object_key, then reloads the listing", async () => {
-  let deleted = false;
+test("register image: sends the source as JSON, reports the new id, refreshes the list", async () => {
+  const registered = mediaRow(42, {
+    object_key: "/images/hero.jpg", source_kind: "asset", source_url: "/images/hero.jpg",
+    display_name: "hero.jpg", size_bytes: 1,
+  });
   const ui = await makeAdminUi(({ path, method }) => {
     const init = defaultInitRoutes({ path });
     if (init) return init;
-    if (method === "GET" && path === "/api/admin/media/orphans") {
-      return jsonResponse(200, deleted
-        ? { orphans: [], scanned: 0, truncated: false, cursor: null }
-        : { orphans: [{ key: "media/lonely.jpg", size_bytes: 7, uploaded_at: null }], scanned: 1, truncated: false, cursor: null });
-    }
-    if (method === "DELETE" && path === "/api/admin/media/orphans") { deleted = true; return jsonResponse(200, { ok: true }); }
+    if (method === "POST" && path === "/api/admin/media") return jsonResponse(201, { media: registered });
+    if (method === "GET" && path.startsWith("/api/admin/media?")) return jsonResponse(200, { media: [registered], total: 1, page: 1, pageSize: 25 });
     return jsonResponse(404, { error: "not_found" });
   });
 
-  await ui.sandbox.loadOrphans(true);
-  assert.match(ui.el("orphansList").textContent, /media\/lonely\.jpg/);
-  const delBtn = findAll(ui.el("orphansList"), (e) => e.tagName === "BUTTON")[0];
-  assert.ok(delBtn, "delete button rendered");
-  await click(delBtn);
+  ui.el("mediaSource").value = "/images/hero.jpg";
+  await ui.sandbox.registerMedia();
 
-  const delReq = ui.requests.find((r) => r.method === "DELETE");
-  assert.ok(delReq, "DELETE issued");
-  assert.equal(JSON.parse(delReq.body).object_key, "media/lonely.jpg");
-  assert.match(ui.el("mediaOk").textContent, /Orphaned file deleted\./);
-  assert.match(ui.el("orphansList").textContent, /No orphaned files found/, "listing refreshed after delete");
+  const post = ui.requests.find((r) => r.method === "POST" && r.path === "/api/admin/media");
+  assert.ok(post, "register POST issued");
+  assert.equal(JSON.parse(post.body).source, "/images/hero.jpg");
+  assert.match(ui.el("mediaOk").textContent, /registered as media #42/);
+  assert.equal(ui.el("mediaSource").value, "", "source input cleared after success");
+  assert.ok(ui.requests.some((r) => r.method === "GET" && r.path.startsWith("/api/admin/media?")), "list refreshed");
 });
 
 test("stale media selection: 404 on open closes the detail and refreshes the list", async () => {

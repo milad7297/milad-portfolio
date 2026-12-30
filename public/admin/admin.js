@@ -432,11 +432,10 @@ function cmsErrorText(error, fallback) {
   if (code === "purge_not_eligible") return "Media can only be purged 30 days after soft-deletion.";
   if (code === "restore_window_expired") return "The 30-day restore window has expired; only a purge remains possible.";
   if (code === "slug_taken") return "That slug is already in use (including by deleted items). Choose another slug.";
-  if (code === "storage_error" && error?.payload?.purged === true) return "The media record was purged, but its stored file could not be deleted. Reconcile the leftover file under Orphaned files below.";
-  if (code === "storage_error") return "The storage operation failed. No change was confirmed — check the media panel and try again.";
-  if (code === "media_still_referenced") return "A media record now references this file, so it was not deleted.";
-  if (code === "orphan_not_found") return "That orphaned file is already gone.";
-  if (code === "invalid_object_key") return "That file identifier is not valid.";
+  if (code === "storage_error") return "The media operation failed in an unexpected way. No change was confirmed — check the media panel and try again.";
+  if (code === "invalid_source" || code === "invalid_fields") return "That image source is not valid. Use a deployed /images/... path (JPEG/PNG/WebP) or an https:// image URL ending in .jpg, .jpeg, .png, or .webp.";
+  if (code === "source_taken") return "That path or URL is already registered. Open the existing entry in the media list instead.";
+  if (code === "upload_not_supported") return "File upload is no longer supported. Commit the image to public/images/ in the repository, deploy, then register its path here.";
   if (code === "not_found") return "This item no longer exists (it may have been deleted or purged elsewhere). Review the refreshed list.";
   if (code === "not_soft_deleted") return "This item must be soft-deleted before it can be purged.";
   if (code === "not_deleted") return "This item is not deleted.";
@@ -482,7 +481,7 @@ function setBusy(button, busy) {
 // flips, and it is always restored in a finally block.
 const PROJECT_ACTION_BTNS = ["saveProjectBtn", "publishProjectBtn", "unpublishProjectBtn", "archiveProjectBtn", "restoreProjectBtn", "deleteProjectBtn", "purgeProjectBtn"];
 const ARTICLE_ACTION_BTNS = ["saveArticleBtn", "previewArticleBtn", "publishArticleBtn", "unpublishArticleBtn", "archiveArticleBtn", "restoreArticleBtn", "deleteArticleBtn", "purgeArticleBtn"];
-const MEDIA_ACTION_BTNS = ["saveMediaBtn", "replaceMediaBtn", "softDeleteMediaBtn", "restoreMediaBtn", "purgeMediaBtn", "mediaUploadBtn"];
+const MEDIA_ACTION_BTNS = ["saveMediaBtn", "replaceMediaBtn", "softDeleteMediaBtn", "restoreMediaBtn", "purgeMediaBtn", "mediaRegisterBtn"];
 
 function setButtonsBusy(ids, busy) {
   for (const id of ids) {
@@ -1034,7 +1033,7 @@ async function loadMedia(resetPage = false) {
       thumb.className = "media-thumb";
       thumb.alt = media.display_name || "";
       thumb.loading = "lazy";
-      thumb.src = `/api/admin/media/${media.id}/content`;
+      thumb.src = mediaDisplaySrc(media);
       const textBox = document.createElement("span");
       textBox.className = "media-item-text";
       const title = document.createElement("span");
@@ -1042,7 +1041,7 @@ async function loadMedia(resetPage = false) {
       title.textContent = media.display_name || media.object_key;
       const meta = document.createElement("span");
       meta.className = "msg-meta";
-      meta.textContent = `${media.content_type} · ${formatBytes(media.size_bytes)} · ${media.referenced_by}${media.deleted_at ? " · deleted" : ""}`;
+      meta.textContent = `${media.content_type} · ${mediaSourceLabel(media)} · ${media.referenced_by}${media.deleted_at ? " · deleted" : ""}`;
       textBox.append(title, meta);
       item.append(thumb, textBox);
       item.addEventListener("click", () => {
@@ -1068,8 +1067,8 @@ function refreshMediaButtons(media) {
   $("restoreMediaBtn").hidden = !deleted;
   $("purgeMediaBtn").hidden = !deleted;
   const parts = [
-    `Key: ${media.object_key}`,
-    `Type: ${media.content_type} · ${formatBytes(media.size_bytes)}`,
+    media.source_url ? `Source: ${media.source_url}` : `Key: ${media.object_key}`,
+    `Type: ${media.content_type} · ${mediaSourceLabel(media)}`,
     `Referenced by: ${media.referenced_by}`,
   ];
   if (deleted) {
@@ -1101,7 +1100,7 @@ async function openMediaDetail(id) {
   $("mCaption").value = media.caption || "";
   $("mDisplayName").value = media.display_name || "";
   const preview = $("mPreview");
-  preview.src = `/api/admin/media/${media.id}/content`;
+  preview.src = mediaDisplaySrc(media);
   preview.alt = media.display_name || "";
   refreshMediaButtons(media);
   $("mediaDetail").hidden = false;
@@ -1140,50 +1139,45 @@ async function saveMediaMeta() {
   }
 }
 
-async function sendMediaFile(path, file) {
-  const form = new FormData();
-  form.append("file", file);
-  const response = await fetch(path, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: authHeaders(),
-    body: form,
-  });
-  let data = null;
-  try { data = await response.json(); } catch { data = null; }
-  if (!response.ok) {
-    const error = new Error(data?.error || `request_failed_${response.status}`);
-    error.status = response.status;
-    error.payload = data;
-    throw error;
+// Display source for thumbnails/previews: registered asset/url media load
+// directly from their source; legacy rows fall back to the authenticated
+// content endpoint (which now fails closed with 404).
+function mediaDisplaySrc(media) {
+  if ((media.source_kind === "asset" || media.source_kind === "url") && typeof media.source_url === "string" && media.source_url !== "") {
+    return media.source_url;
   }
-  return data;
+  return `/api/admin/media/${media.id}/content`;
 }
 
-async function uploadMedia() {
+function mediaSourceLabel(media) {
+  if (media.source_kind === "asset") return "repository asset";
+  if (media.source_kind === "url") return "external URL";
+  return formatBytes(media.size_bytes);
+}
+
+async function registerMedia() {
   const st = cmsState.media;
   if (st.busy) return;
-  const input = $("mediaFile");
-  const file = input.files && input.files[0];
-  if (!file) { setError($("mediaError"), "Choose an image file first (JPEG, PNG, or WebP, up to 10 MB)."); return; }
+  const input = $("mediaSource");
+  const source = input.value.trim();
+  if (!source) { setError($("mediaError"), "Enter an image path (/images/...) or https:// URL first. To add a new file, commit it to public/images/ in the repository and deploy, then register its path."); return; }
   setError($("mediaError"), null);
   cmsShowOk("mediaOk", "");
-  const btn = $("mediaUploadBtn");
+  const btn = $("mediaRegisterBtn");
   st.busy = true;
   setBusy(btn, true);
-  $("mediaUploadState").textContent = "Uploading\u2026";
-  let uploaded = false;
+  $("mediaRegisterState").textContent = "Registering\u2026";
   try {
-    await sendMediaFile("/api/admin/media", file);
+    const data = await cmsMutate("/api/admin/media", "POST", { source });
     input.value = "";
-    cmsShowOk("mediaOk", "Uploaded.");
-    uploaded = true;
+    const id = data?.media?.id;
+    cmsShowOk("mediaOk", Number.isSafeInteger(id) && id > 0 ? `Image registered as media #${id}. Enter this ID in the project/article editor to use it.` : "Image registered. Enter its ID in the project/article editor to use it.");
     await refreshAfterMutation("mediaError", () => loadMedia(true));
   } catch (error) {
-    cmsShowError("mediaError", error, "Upload failed. Only JPEG, PNG, or WebP up to 10 MB are accepted.");
+    cmsShowError("mediaError", error, "Could not register that image source.");
   } finally {
     setBusy(btn, false);
-    $("mediaUploadState").textContent = "";
+    $("mediaRegisterState").textContent = "";
     st.busy = false;
   }
 }
@@ -1192,20 +1186,19 @@ async function replaceMedia() {
   const st = cmsState.media;
   if (st.busy) return;
   const id = st.selectedId;
-  const input = $("mediaReplaceFile");
-  const file = input.files && input.files[0];
-  if (!id || !file) { setError($("mediaError"), "Choose a replacement image first."); return; }
+  const input = $("mediaReplaceSource");
+  const source = input.value.trim();
+  if (!id || !source) { setError($("mediaError"), "Enter a replacement image path (/images/...) or https:// URL first."); return; }
   st.busy = true;
   setButtonsBusy(MEDIA_ACTION_BTNS, true);
-  let replaced = false;
   try {
-    if (!window.confirm("Replace this media everywhere it is referenced? The old file is soft-deleted and the new file takes its place.")) return;
+    if (!window.confirm("Replace this media everywhere it is referenced? The new source takes its place and this record is soft-deleted. The old image file itself is not deleted.")) return;
     setError($("mediaError"), null);
     cmsShowOk("mediaOk", "");
-    const data = await withStepUpRetry(() => sendMediaFile(`/api/admin/media/${id}/replace`, file));
+    const data = await withStepUpRetry(() => cmsMutate(`/api/admin/media/${id}/replace`, "POST", { source }));
     input.value = "";
-    cmsShowOk("mediaOk", "Media replaced. References now point at the new file.");
-    // L8: select and display the NEW media record from the response, not
+    cmsShowOk("mediaOk", "Media replaced. References now point at the new source.");
+    // Select and display the NEW media record from the response, not
     // the superseded (now soft-deleted) one.
     const newId = data?.media?.id;
     if (Number.isSafeInteger(newId) && newId > 0) {
@@ -1215,7 +1208,6 @@ async function replaceMedia() {
       st.selectedId = null;
       $("mediaDetail").hidden = true;
     }
-    replaced = true;
     await refreshAfterMutation("mediaError", async () => {
       await loadMedia();
       if (st.selectedId) await openMediaDetail(st.selectedId);
@@ -1237,7 +1229,6 @@ async function mediaTransition(action) {
   setButtonsBusy(MEDIA_ACTION_BTNS, true);
   setError($("mediaError"), null);
   cmsShowOk("mediaOk", "");
-  let partialPurge = false;
   try {
     if (action === "delete") {
       if (!window.confirm("Soft-delete this media? It can be restored within 30 days.")) return;
@@ -1247,36 +1238,16 @@ async function mediaTransition(action) {
       await cmsMutate(`/api/admin/media/${id}/restore`, "POST", {});
       cmsShowOk("mediaOk", "Media restored.");
     } else if (action === "purge") {
-      if (!window.confirm("Permanently purge this media and delete its stored file? This cannot be undone.")) return;
-      try {
-        await withStepUpRetry(() => cmsMutate(`/api/admin/media/${id}/purge`, "POST", {}));
-      } catch (error) {
-        // Partial completion (L5): the record purge committed but deleting
-        // the stored object failed (500 storage_error with purged:true).
-        // Report it as exactly that — never as a clean success or a total
-        // failure — and surface the leftover object for reconciliation.
-        if (error?.payload?.error === "storage_error" && error?.payload?.purged === true) {
-          partialPurge = true;
-        } else {
-          throw error;
-        }
-      }
+      if (!window.confirm("Permanently purge this media record? This cannot be undone. The image file itself (repository asset or external URL) is not deleted.")) return;
+      await withStepUpRetry(() => cmsMutate(`/api/admin/media/${id}/purge`, "POST", {}));
       st.selectedId = null;
       $("mediaDetail").hidden = true;
-      cmsShowOk(
-        "mediaOk",
-        partialPurge
-          ? "Media record purged, but its stored file could not be deleted. The leftover file is listed under Orphaned files below."
-          : "Media purged permanently.",
-      );
+      cmsShowOk("mediaOk", "Media record purged permanently.");
     }
     await refreshAfterMutation("mediaError", async () => {
       await loadMedia();
       if (st.selectedId) await openMediaDetail(st.selectedId);
     });
-    if (partialPurge) {
-      await loadOrphans(true).catch(() => {});
-    }
   } catch (error) {
     cmsShowError("mediaError", error, "Action failed.");
     return;
@@ -1284,78 +1255,6 @@ async function mediaTransition(action) {
     st.busy = false;
     setButtonsBusy(MEDIA_ACTION_BTNS, false);
   }
-}
-
-// ------------------------------ orphaned files ------------------------------
-// Stored objects with no media row (e.g. a purge whose R2 delete failed
-// after the DB commit). Listing is read-only and paged by cursor; deleting
-// one confirms first, requires step-up (retry-once), and the server
-// re-verifies no media row references the key immediately before deleting.
-let orphansCursor = null;
-
-async function loadOrphans(reset = false) {
-  if (reset) orphansCursor = null;
-  const params = new URLSearchParams();
-  if (orphansCursor) params.set("cursor", orphansCursor);
-  const query = params.toString();
-  const data = await api(`/api/admin/media/orphans${query ? `?${query}` : ""}`);
-  const list = $("orphansList");
-  if (reset) list.replaceChildren();
-  const orphans = data.orphans || [];
-  if (reset && orphans.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "muted";
-    empty.textContent = "No orphaned files found in the scanned set.";
-    list.append(empty);
-  }
-  for (const orphan of orphans) {
-    const item = document.createElement("div");
-    item.className = "msg-item";
-    const title = document.createElement("span");
-    title.className = "msg-title";
-    title.textContent = orphan.key;
-    const meta = document.createElement("span");
-    meta.className = "msg-meta";
-    const bits = [];
-    if (orphan.size_bytes !== null && orphan.size_bytes !== undefined) bits.push(formatBytes(orphan.size_bytes));
-    if (orphan.uploaded_at) bits.push(`uploaded ${orphan.uploaded_at}`);
-    meta.textContent = bits.join(" · ");
-    const delBtn = document.createElement("button");
-    delBtn.type = "button";
-    delBtn.className = "btn btn-danger";
-    delBtn.textContent = "Delete file";
-    delBtn.addEventListener("click", () => deleteOrphan(orphan.key, delBtn));
-    item.append(title, meta, delBtn);
-    list.append(item);
-  }
-  orphansCursor = data.truncated ? data.cursor : null;
-  $("orphansState").textContent =
-    `Scanned ${data.scanned ?? 0} stored file${data.scanned === 1 ? "" : "s"}` +
-    (data.truncated ? " — more remain, load again for the next page." : ".");
-  const loadBtn = $("orphansLoadBtn");
-  if (loadBtn) loadBtn.textContent = orphansCursor ? "Load more orphaned files" : "Load orphaned files";
-  setError($("mediaError"), null);
-}
-
-async function deleteOrphan(objectKey, button) {
-  if (button && button.disabled) return;
-  if (!window.confirm(`Delete orphaned file ${objectKey}? This cannot be undone.`)) return;
-  setBusy(button, true);
-  try {
-    await withStepUpRetry(() => cmsMutate("/api/admin/media/orphans", "DELETE", { object_key: objectKey }));
-  } catch (error) {
-    if (error?.status === 404) {
-      // Already gone (deleted elsewhere): refresh the listing quietly.
-      await loadOrphans(true).catch(() => {});
-      cmsShowOk("mediaOk", "That orphaned file was already gone. The list was refreshed.");
-    } else {
-      setError($("mediaError"), cmsErrorText(error, "Could not delete the orphaned file."));
-      setBusy(button, false);
-    }
-    return;
-  }
-  cmsShowOk("mediaOk", "Orphaned file deleted.");
-  await loadOrphans(true).catch(() => {});
 }
 
 // ------------------------------ site content ------------------------------
@@ -1533,25 +1432,12 @@ function wireCms() {
   $("mediaUnusedOnly").addEventListener("change", () => loadMedia(true).catch(onError("mediaError")));
   $("mediaPrevBtn").addEventListener("click", () => { if (cmsState.media.page > 1) { cmsState.media.page -= 1; loadMedia().catch(onError("mediaError")); } });
   $("mediaNextBtn").addEventListener("click", () => { cmsState.media.page += 1; loadMedia().catch(onError("mediaError")); });
-  $("mediaUploadBtn").addEventListener("click", () => uploadMedia());
+  $("mediaRegisterBtn").addEventListener("click", () => registerMedia());
   $("saveMediaBtn").addEventListener("click", () => saveMediaMeta());
   $("replaceMediaBtn").addEventListener("click", () => replaceMedia());
   $("softDeleteMediaBtn").addEventListener("click", () => mediaTransition("delete"));
   $("restoreMediaBtn").addEventListener("click", () => mediaTransition("restore"));
   $("purgeMediaBtn").addEventListener("click", () => mediaTransition("purge"));
-  $("orphansLoadBtn").addEventListener("click", async () => {
-    const btn = $("orphansLoadBtn");
-    if (btn.disabled) return;
-    setBusy(btn, true);
-    try {
-      await loadOrphans(!orphansCursor);
-    } catch (error) {
-      cmsShowError("mediaError", error, "Could not list orphaned files.");
-    } finally {
-      setBusy(btn, false);
-    }
-  });
-
   // site content is rendered (with its own buttons) by loadSiteContent.
 
   // audit

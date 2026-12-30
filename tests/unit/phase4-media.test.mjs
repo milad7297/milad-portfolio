@@ -1,10 +1,9 @@
-// Phase 4 media backend tests: multipart pre-parse gate, magic-byte type
-// verification, R2 storage via an in-memory test double (NOT real R2),
-// DB/audit compensation, public delivery authorization, soft-delete gate
-// + 30-day grace restore, admin metadata APIs, and rate limiting. Uses the
-// in-memory fake D1 pattern from prior phases; the same handlers/SQL are
-// additionally exercised against real disposable SQLite + Wrangler-local
-// R2 emulation in manual validation (see final report).
+// Phase 4 media backend tests (R2-free revision): media registration of
+// existing repository asset paths / validated https image URLs (no byte
+// upload anywhere), duplicate-source protection, atomic row+audit commits,
+// public serializer gating on published references, soft-delete gate +
+// 30-day grace restore, admin metadata APIs, and rate limiting. Uses the
+// in-memory fake D1 pattern from prior phases — NOT a real database.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -186,6 +185,9 @@ class FakeDB {
       cols.forEach((c, i) => { row[c] = vals[i]; });
       if (this.media.some((m) => m.object_key === row.object_key)) {
         throw new Error("UNIQUE constraint failed: media.object_key");
+      }
+      if (row.source_url && this.media.some((m) => m.source_url === row.source_url)) {
+        throw new Error("UNIQUE constraint failed: media.source_url");
       }
       this.media.push(row);
       this.lastInsertId = row.id;
@@ -391,7 +393,7 @@ class FakeDB {
     if (sql.includes("content_type = ?")) { const t = p[idx++]; rows = rows.filter((r) => r.content_type === t); }
     if (sql.includes("LIKE")) {
       const raw = unescapeLikePattern(p[idx]).toLowerCase();
-      rows = rows.filter((r) => `${r.display_name} ${r.object_key}`.toLowerCase().includes(raw));
+      rows = rows.filter((r) => `${r.display_name} ${r.object_key} ${r.source_url ?? ""}`.toLowerCase().includes(raw));
     }
     if (sql.includes("NOT EXISTS (SELECT 1 FROM projects")) {
       rows = rows.filter((r) => {
@@ -514,6 +516,10 @@ class FakeDB {
       return hit ? { hit: 1 } : null;
     }
     if (sql.includes("FROM media")) {
+      if (sql.includes("source_url = ?") && sql.includes("object_key = ?")) {
+        const row = this.media.find((r) => r.object_key === p[0] || r.source_url === p[1]);
+        return row ? { id: row.id } : null;
+      }
       if (sql.includes("object_key = ?")) {
         let row = this.media.find((r) => r.object_key === p[0]);
         if (row && sql.includes("deleted_at IS NULL") && row.deleted_at) row = undefined;
@@ -587,68 +593,13 @@ class FakeDB {
 }
 
 
-// In-memory R2 test double (deterministic; NOT real R2).
-class FakeR2 {
-  constructor() {
-    this.objects = new Map();
-    this.failPut = false;
-    this.failGet = false;
-    this.puts = 0;
-    this.deletes = 0;
-  }
-  async put(key, body, opts = {}) {
-    if (this.failPut) throw new Error("simulated R2 put failure");
-    // Faithful create-only emulation: onlyIf etagDoesNotMatch "*" resolves
-    // null and stores nothing when the key already exists.
-    if (opts?.onlyIf?.etagDoesNotMatch === "*" && this.objects.has(key)) return null;
-    const bytes = body instanceof Uint8Array ? Uint8Array.from(body) : new Uint8Array(await new Response(body).arrayBuffer());
-    this.objects.set(key, {
-      bytes,
-      contentType: opts?.httpMetadata?.contentType || null,
-      etag: `"fake-${this.objects.size}-${key}"`,
-    });
-    this.puts += 1;
-    return {};
-  }
-  async get(key) {
-    if (this.failGet) throw new Error("simulated R2 get failure");
-    const entry = this.objects.get(key);
-    if (!entry) return null;
-    return {
-      etag: entry.etag,
-      httpMetadata: { contentType: entry.contentType },
-      arrayBuffer: async () => Uint8Array.from(entry.bytes).buffer,
-    };
-  }
-  async delete(key) {
-    this.deletes += 1;
-    this.objects.delete(key);
-    return {};
-  }
-  async head(key) {
-    const entry = this.objects.get(key);
-    if (!entry) return null;
-    return { key, size: entry.bytes.byteLength, etag: entry.etag, uploaded: entry.uploaded ?? null, httpMetadata: { contentType: entry.contentType } };
-  }
-  async list({ limit = 1000, cursor } = {}) {
-    const keys = [...this.objects.keys()].sort();
-    const start = cursor ? Number.parseInt(cursor, 10) || 0 : 0;
-    const slice = keys.slice(start, start + limit);
-    const end = start + slice.length;
-    return {
-      objects: slice.map((key) => ({ key, size: this.objects.get(key).bytes.byteLength, uploaded: this.objects.get(key).uploaded ?? null })),
-      truncated: end < keys.length,
-      cursor: end < keys.length ? String(end) : null,
-    };
-  }
-}
-
 // ------------------------------------------------------------ test plumbing
 async function makeEnv(extra = {}) {
   const db = new FakeDB();
-  const r2 = new FakeR2();
+  // Deliberately NO Media/R2-style storage binding: registration must work
+  // (and the whole suite must pass) with only DB + secrets configured.
   const env = {
-    DB: db, MEDIA: r2, ORIGIN,
+    DB: db, ORIGIN,
     SESSION_SECRET: "test-session-secret-0123456789",
     IP_HASH_SECRET: "test-ip-hash-secret",
     RP_ID: "example.test",
@@ -656,7 +607,7 @@ async function makeEnv(extra = {}) {
   };
   const full = await createSession(db, env, { userId: 1, kind: "full" });
   const rec = await createSession(db, env, { userId: 1, kind: "recovery" });
-  return { db, env, full, rec, r2 };
+  return { db, env, full, rec };
 }
 
 function headers(ctx, { csrf = true, cookie = null, origin = ORIGIN } = {}) {
@@ -748,9 +699,27 @@ async function upload(ctx, { parts, boundary = "----phase4boundary", contentType
   return worker.fetch(new Request(`${ORIGIN}/api/admin/media`, { method: "POST", headers: h, body: bodyBytes }), ctx.env);
 }
 
-async function uploadOk(ctx, bytes, opts = {}) {
-  const res = await upload(ctx, { parts: [filePart(bytes, opts)] });
-  assert.equal(res.status, 201, `upload failed: ${res.status} ${await res.clone().text()}`);
+let registerCounter = 0;
+// Historical helper name kept for downstream tests: registers a unique
+// repository asset path instead of uploading bytes. The first argument is
+// ignored (kept for call-site compatibility); opts.filename sets the
+// display name and extension, opts.source registers an explicit source.
+async function uploadOk(ctx, _bytes, opts = {}) {
+  const ext = opts.filename?.match(/\.(jpe?g|png|webp)$/i)?.[1]?.toLowerCase()
+    || (opts.contentType === "image/png" ? "png" : opts.contentType === "image/webp" ? "webp" : "jpg");
+  registerCounter += 1;
+  const json = { source: opts.source ?? `/images/reg-${registerCounter}.${ext}` };
+  if (opts.display_name ?? opts.filename) json.display_name = opts.display_name ?? opts.filename;
+  if (opts.alt_text !== undefined) json.alt_text = opts.alt_text;
+  if (opts.caption !== undefined) json.caption = opts.caption;
+  const res = await call(ctx, "POST", "/api/admin/media", { json });
+  assert.equal(res.status, 201, `register failed: ${res.status} ${await res.clone().text()}`);
+  return (await body(res)).media;
+}
+
+async function registerSourceOk(ctx, json) {
+  const res = await call(ctx, "POST", "/api/admin/media", { json });
+  assert.equal(res.status, 201, `register failed: ${res.status} ${await res.clone().text()}`);
   return (await body(res)).media;
 }
 
@@ -772,175 +741,194 @@ test("media auth matrix: anon/recovery 401, CSRF 403, cross-origin 403", async (
   res = await worker.fetch(new Request(`${ORIGIN}/api/admin/media/1/content`), ctx.env);
   assert.equal(res.status, 401);
   assert.equal(ctx.db.media.length, 0);
-  assert.equal(ctx.r2.objects.size, 0);
+  assert.equal(ctx.db.audit.length, 0);
 });
 
-test("upload acceptance: JPEG/PNG/WebP by magic bytes, UUID keys, audit shape", async () => {
+test("register acceptance: asset paths + https URLs, inferred types, audit shape, duplicates", async () => {
   const ctx = await makeEnv();
-  const cases = [
-    [jpegBytes(), "a.jpg", "image/jpeg", "jpg"],
-    [pngBytes(), "b.png", "image/png", "png"],
-    [webpBytes(), "c.webp", "image/webp", "webp"],
-  ];
-  const uploaded = [];
-  for (const [bytes, filename, mime, ext] of cases) {
-    const media = await uploadOk(ctx, bytes, { filename, contentType: mime });
-    uploaded.push(media);
-    assert.equal(media.content_type, mime);
-    assert.equal(media.size_bytes, bytes.byteLength);
-    assert.match(media.object_key, new RegExp(`^media/${UUID_V4_RE}\\.${ext}$`));
-    assert.equal(media.display_name, filename);
-    assert.equal(media.alt_text, "");
-    assert.equal(media.deleted_at, null);
-    const stored = ctx.r2.objects.get(media.object_key);
-    assert.ok(stored, "object stored in R2");
-    assert.deepEqual([...stored.bytes], [...bytes]);
-    assert.equal(stored.contentType, mime);
-  }
-  assert.equal(new Set(uploaded.map((m) => m.object_key)).size, 3);
+  const asset = await registerSourceOk(ctx, { source: "/images/hero.jpg", alt_text: "Hero", caption: "cap" });
+  assert.equal(asset.content_type, "image/jpeg");
+  assert.equal(asset.source_kind, "asset");
+  assert.equal(asset.source_url, "/images/hero.jpg");
+  assert.equal(asset.object_key, "/images/hero.jpg");
+  assert.equal(asset.url, "/images/hero.jpg");
+  assert.equal(asset.display_name, "hero.jpg");
+  assert.equal(asset.alt_text, "Hero");
+  assert.equal(asset.caption, "cap");
+  assert.equal(asset.deleted_at, null);
 
-  // Sniffed type wins over a lying filename.
-  const lied = await uploadOk(ctx, pngBytes(), { filename: "lied.jpg", contentType: "image/png" });
-  assert.ok(lied.object_key.endsWith(".png"));
-  assert.equal(lied.content_type, "image/png");
+  const bare = await registerSourceOk(ctx, { source: "images/second.PNG" });
+  assert.equal(bare.source_url, "/images/second.png", "leading slash added, extension normalized");
+  assert.equal(bare.content_type, "image/png");
 
-  const audits = ctx.db.audit.filter((a) => a.action === "media_uploaded");
-  assert.equal(audits.length, 4);
-  assert.deepEqual(JSON.parse(audits[0].metadata), { content_type: "image/jpeg", size_bytes: jpegBytes().byteLength });
+  const webp = await registerSourceOk(ctx, { source: "/images/third.webp", display_name: "Third" });
+  assert.equal(webp.content_type, "image/webp");
+  assert.equal(webp.display_name, "Third");
+
+  const external = await registerSourceOk(ctx, { source: "https://CDN.Example.com/img/photo.JPEG?sign=abc" });
+  assert.equal(external.source_kind, "url");
+  assert.equal(external.source_url, "https://cdn.example.com/img/photo.jpeg?sign=abc");
+  assert.equal(external.content_type, "image/jpeg");
+  assert.match(external.object_key, /^url:[0-9a-f]{64}$/);
+  assert.equal(external.url, external.source_url);
+
+  const sameOrigin = await registerSourceOk(ctx, { source: `${ORIGIN}/images/from-origin.webp` });
+  assert.equal(sameOrigin.source_kind, "asset");
+  assert.equal(sameOrigin.source_url, "/images/from-origin.webp");
+
+  const audits = ctx.db.audit.filter((a) => a.action === "media_registered");
+  assert.equal(audits.length, 5);
+  assert.deepEqual(JSON.parse(audits[0].metadata), { source_kind: "asset", content_type: "image/jpeg" });
+  assert.deepEqual(JSON.parse(audits[3].metadata), { source_kind: "url", content_type: "image/jpeg" });
   assert.equal(audits[0].target_type, "media");
-  assert.equal(audits[0].target_id, uploaded[0].id);
-  assert.equal(JSON.stringify(audits.map((a) => a.metadata)).includes("a.jpg"), false);
+  assert.equal(audits[0].target_id, asset.id);
+  const auditJson = JSON.stringify(audits.map((a) => a.metadata));
+  assert.equal(auditJson.includes("hero.jpg"), false, "audit never carries paths/URLs");
+  assert.equal(auditJson.includes("cdn.example.com"), false);
+
+  // Duplicate source (asset path and external URL) -> 409, no new row/audit.
+  const mediaBefore = ctx.db.media.length;
+  const auditBefore = ctx.db.audit.length;
+  let res = await call(ctx, "POST", "/api/admin/media", { json: { source: "/images/hero.jpg" } });
+  assert.equal(res.status, 409);
+  assert.equal((await body(res)).error, "source_taken");
+  res = await call(ctx, "POST", "/api/admin/media", { json: { source: "https://cdn.example.com/img/photo.jpeg?sign=abc" } });
+  assert.equal(res.status, 409);
+  assert.equal(ctx.db.media.length, mediaBefore);
+  assert.equal(ctx.db.audit.length, auditBefore);
 });
 
-test("upload rejection: SVG/GIF/spoofed/mismatched types -> 415, nothing stored", async () => {
-  const ctx = await makeEnv();
-  const cases = [
-    [svgBytes(), "x.svg", "image/svg+xml"],
-    [gifBytes(), "x.gif", "image/gif"],
-    [new TextEncoder().encode("not an image at all"), "x.jpg", "image/jpeg"],
-    [pngBytes(), "x.jpg", "image/jpeg"],   // declared disagrees with magic
-    [jpegBytes(), "x.png", "image/png"],   // declared disagrees with magic
-    [jpegBytes(), "x.jpg", "text/plain"],
-    [jpegBytes(), "x.jpg", ""],            // no declared type -> cannot agree
+test("register asset existence: ASSETS-backed check rejects undeployed paths, never fetches external URLs", async () => {
+  const fetched = [];
+  const fakeAssets = {
+    fetch: async (req) => {
+      fetched.push(req.url);
+      const u = new URL(req.url);
+      if (u.pathname === "/images/deployed.jpg") {
+        return new Response(null, { status: 200, headers: { "content-type": "image/jpeg" } });
+      }
+      return new Response(null, { status: 404, headers: { "content-type": "text/plain" } });
+    },
+  };
+  const ctx = await makeEnv({ ASSETS: fakeAssets });
+
+  const ok = await registerSourceOk(ctx, { source: "/images/deployed.jpg" });
+  assert.equal(ok.source_kind, "asset");
+  assert.ok(fetched.some((u) => u.endsWith("/images/deployed.jpg")), "deployed path verified via ASSETS");
+
+  const before = ctx.db.media.length;
+  const res = await call(ctx, "POST", "/api/admin/media", { json: { source: "/images/not-deployed.jpg" } });
+  assert.equal(res.status, 400);
+  assert.equal((await body(res)).error, "invalid_source");
+  assert.equal(ctx.db.media.length, before, "undeployed path creates no row");
+
+  const fetchedBefore = fetched.length;
+  const external = await registerSourceOk(ctx, { source: "https://cdn.example.com/remote.png" });
+  assert.equal(external.source_kind, "url");
+  assert.equal(fetched.length, fetchedBefore, "external URLs are never fetched");
+});
+
+test("register rejection: unsafe/scriptable sources -> 400 invalid_source, nothing stored", async () => {
+  const ctx = await makeEnv({ MEDIA_REGISTER_LIMIT: "1000" });
+  const bad = [
+    "/images/x.svg",
+    "/images/x.gif",
+    "/images/x.jpg.exe",
+    "https://example.com/x.svg",
+    "https://example.com/x.gif",
+    "http://example.com/x.jpg",
+    "javascript:alert(1)//x.jpg",
+    "data:image/jpeg;base64,/9j/abc.jpg",
+    "file:///etc/passwd.jpg",
+    "/images/../secret.jpg",
+    "/images/%2e%2e/secret.jpg",
+    "/images\\evil.jpg",
+    "C:\\images\\x.jpg",
+    "//example.com/x.jpg",
+    "/api/admin/media/1.jpg",
+    "/images/x.jpg?v=1",
+    "/images/x.jpg#frag",
+    "https://user:pass@example.com/x.jpg",
+    "https://example.com/x.jpg#frag",
+    "https://localhost/x.jpg",
+    "https://example/x.jpg",
+    "https://example.com/x%2ey.jpg",
+    "https://example.com/evil%2e%2e/x.jpg",
+    "",
+    "   ",
+    "/images/.hidden.jpg",
+    "/images//double.jpg",
+    "/images/x",
+    "x.jpg ", // trailing space trimmed by JSON layer? no: trimmed -> valid asset; removed below
   ];
-  for (const [bytes, filename, ct] of cases) {
-    const res = await upload(ctx, { parts: [filePart(bytes, { filename, contentType: ct })] });
-    assert.equal(res.status, 415, `${filename} as ${ct}`);
-    assert.equal((await body(res)).error, "unsupported_media_type");
+  bad.pop(); // trailing-space case is valid after trim; exercised in r2free battery
+  for (const source of bad) {
+    const res = await call(ctx, "POST", "/api/admin/media", { json: { source } });
+    assert.equal(res.status, 400, JSON.stringify(source));
+    assert.equal((await body(res)).error, "invalid_source", JSON.stringify(source));
+  }
+  // Non-string source and unknown fields.
+  let res = await call(ctx, "POST", "/api/admin/media", { json: { source: 42 } });
+  assert.equal(res.status, 400);
+  res = await call(ctx, "POST", "/api/admin/media", { json: { source: "/images/ok.jpg", size_bytes: 5 } });
+  assert.equal(res.status, 400);
+  assert.equal((await body(res)).error, "invalid_fields");
+  const protoHeaders = headers(ctx);
+  protoHeaders["content-type"] = "application/json";
+  res = await worker.fetch(new Request(`${ORIGIN}/api/admin/media`, {
+    method: "POST", headers: protoHeaders,
+    body: '{"source":"/images/ok.jpg","__proto__":{"polluted":true}}',
+  }), ctx.env);
+  assert.equal(res.status, 400);
+  assert.equal((await body(res)).error, "invalid_fields");
+  assert.equal({}.polluted, undefined);
+  assert.equal(ctx.db.media.length, 0);
+  assert.equal(ctx.db.audit.length, 0);
+});
+
+test("multipart upload no longer exists: 501 upload_not_supported, nothing stored", async () => {
+  const ctx = await makeEnv();
+  const variants = [
+    { parts: [filePart(jpegBytes())] },
+    { parts: [filePart(jpegBytes())], contentType: "multipart/form-data" },
+    { parts: [filePart(pngBytes(), { filename: "x.png", contentType: "image/png" })], contentType: 'multipart/form-data; boundary="a;b"' },
+    { parts: [filePart(jpegBytes())], contentLength: null },
+    { parts: [filePart(svgBytes(), { filename: "x.svg", contentType: "image/svg+xml" })] },
+  ];
+  for (const v of variants) {
+    const res = await upload(ctx, v);
+    assert.equal(res.status, 501, JSON.stringify(Object.keys(v)));
+    assert.equal((await body(res)).error, "upload_not_supported");
   }
   assert.equal(ctx.db.media.length, 0);
-  assert.equal(ctx.r2.objects.size, 0);
   assert.equal(ctx.db.audit.length, 0);
 });
 
-test("upload size gates: zero-byte -> empty_file, >10MiB -> 413, nothing stored", async () => {
+test("register failure: DB/audit batch failure stores no row and no audit", async () => {
   const ctx = await makeEnv();
-  let res = await upload(ctx, { parts: [filePart(new Uint8Array(0))] });
-  assert.equal(res.status, 400);
-  assert.equal((await body(res)).error, "empty_file");
-
-  const big = new Uint8Array(10485761);
-  big[0] = 0xff; big[1] = 0xd8; big[2] = 0xff;
-  res = await upload(ctx, { parts: [filePart(big)] });
-  assert.equal(res.status, 413);
-  assert.equal((await body(res)).error, "payload_too_large");
-
-  assert.equal(ctx.db.media.length, 0);
-  assert.equal(ctx.r2.objects.size, 0);
-});
-
-test("multipart pre-parse gate: boundary, Content-Length, part structure", async () => {
-  const ctx = await makeEnv();
-  const good = [filePart(jpegBytes())];
-
-  let res = await upload(ctx, { parts: good, contentType: "multipart/form-data" });
-  assert.equal(res.status, 400);
-  assert.equal((await body(res)).error, "invalid_multipart");
-
-  res = await upload(ctx, { parts: good, contentLength: null });
-  assert.equal(res.status, 400);
-  assert.equal((await body(res)).error, "content_length_required");
-
-  res = await upload(ctx, { parts: good, contentLength: "abc" });
-  assert.equal(res.status, 400);
-  assert.equal((await body(res)).error, "invalid_content_length");
-
-  res = await upload(ctx, { parts: good, contentLength: 11534337 });
-  assert.equal(res.status, 413);
-  assert.equal((await body(res)).error, "payload_too_large");
-
-  res = await upload(ctx, {
-    parts: [filePart(jpegBytes()), { name: "a", bytes: "1" }, { name: "b", bytes: "2" }, { name: "c", bytes: "3" }, { name: "d", bytes: "4" }],
-  });
-  assert.equal(res.status, 400);
-  assert.equal((await body(res)).error, "invalid_multipart");
-
-  res = await upload(ctx, { parts: [filePart(jpegBytes()), filePart(pngBytes(), { filename: "second.png", contentType: "image/png" })] });
-  assert.equal(res.status, 400);
-  assert.equal((await body(res)).error, "invalid_multipart");
-
-  res = await upload(ctx, { parts: [{ name: "note", bytes: "hello" }] });
-  assert.equal(res.status, 400);
-  assert.equal((await body(res)).error, "invalid_multipart");
-
-  res = await upload(ctx, { parts: [filePart(jpegBytes()), { name: "note", bytes: "x".repeat(2049) }] });
-  assert.equal(res.status, 400);
-  assert.equal((await body(res)).error, "invalid_multipart");
-
-  // Declared boundary does not match body boundary -> parse failure mapped.
-  res = await upload(ctx, { parts: good, contentType: "multipart/form-data; boundary=----WRONG" });
-  assert.equal(res.status, 400);
-  assert.equal((await body(res)).error, "invalid_multipart");
-
-  // Not multipart at all.
-  res = await upload(ctx, { parts: good, contentType: "application/json" });
-  assert.equal(res.status, 400);
-  assert.equal((await body(res)).error, "invalid_multipart");
-
-  assert.equal(ctx.db.media.length, 0);
-  assert.equal(ctx.r2.objects.size, 0);
-});
-
-test("upload failures: R2 put failure stores nothing; DB/audit failure compensates R2 object", async () => {
-  const ctx = await makeEnv();
-  ctx.r2.failPut = true;
-  let res = await upload(ctx, { parts: [filePart(jpegBytes())] });
-  assert.equal(res.status, 500);
-  assert.equal((await body(res)).error, "storage_error");
-  assert.equal(ctx.db.media.length, 0);
-  assert.equal(ctx.db.audit.length, 0);
-  assert.equal(ctx.r2.objects.size, 0);
-  ctx.r2.failPut = false;
-
   ctx.db.failAuditInsert = true;
-  res = await upload(ctx, { parts: [filePart(jpegBytes())] });
+  const res = await call(ctx, "POST", "/api/admin/media", { json: { source: "/images/fail.jpg" } });
   assert.equal(res.status, 500);
   assert.equal(ctx.db.media.length, 0);
   assert.equal(ctx.db.audit.length, 0);
-  assert.equal(ctx.r2.objects.size, 0, "orphan R2 object compensated");
-  assert.equal(ctx.r2.deletes >= 1, true);
   ctx.db.failAuditInsert = false;
-
-  const media = await uploadOk(ctx, jpegBytes());
+  const media = await registerSourceOk(ctx, { source: "/images/fail.jpg" });
   assert.ok(media.id > 0);
-  assert.equal(ctx.r2.objects.size, 1);
+  assert.equal(ctx.db.media.length, 1);
 });
 
-test("public delivery lifecycle: alt gate, publish grants, unpublish/delete revokes, HEAD", async () => {
+test("public lifecycle: alt gate, publish exposes direct source URL, unpublish/delete/scheduling gate", async () => {
   const ctx = await makeEnv();
-  const bytes = jpegBytes(128);
-  const media = await uploadOk(ctx, bytes, { filename: "hero.jpg" });
-  assert.equal(media.url, `/api/public/media/${media.object_key.slice("media/".length)}`);
-  const token = media.object_key.slice("media/".length);
-  const pubUrl = `/api/public/media/${token}`;
+  const media = await registerSourceOk(ctx, { source: "/images/hero.jpg" });
+  assert.equal(media.url, "/images/hero.jpg");
 
   const project = await createProjectOk(ctx, { slug: "pub-media", title: "Pub", cover_media_id: media.id, gallery: [media.id] });
 
-  // Draft-only reference: indistinguishable 404.
-  let res = await call(ctx, "GET", pubUrl, { cookie: "", csrf: false });
+  // Draft-only reference: public detail is 404.
+  let res = await call(ctx, "GET", "/api/public/projects/pub-media", { cookie: "", csrf: false });
   assert.equal(res.status, 404);
 
-  // Publish blocked: uploaded media has no alt text yet.
+  // Publish blocked: registered media has no alt text yet.
   res = await call(ctx, "POST", `/api/admin/projects/${project.id}/publish`);
   assert.equal(res.status, 400);
   assert.equal((await body(res)).error, "media_alt_required");
@@ -950,85 +938,68 @@ test("public delivery lifecycle: alt gate, publish grants, unpublish/delete revo
   res = await call(ctx, "POST", `/api/admin/projects/${project.id}/publish`);
   assert.equal(res.status, 200);
 
-  res = await call(ctx, "GET", pubUrl, { cookie: "", csrf: false });
+  res = await call(ctx, "GET", "/api/public/projects/pub-media", { cookie: "", csrf: false });
   assert.equal(res.status, 200);
-  assert.equal(res.headers.get("content-type"), "image/jpeg");
-  assert.equal(res.headers.get("cache-control"), "no-store");
-  assert.equal(res.headers.get("x-content-type-options"), "nosniff");
-  assert.equal(res.headers.get("content-disposition"), "inline");
-  const got = new Uint8Array(await res.arrayBuffer());
-  assert.deepEqual([...got], [...bytes]);
+  let data = await body(res);
+  assert.equal(data.project.cover.url, "/images/hero.jpg");
+  assert.equal(data.project.cover.alt, "Hero alt");
+  assert.equal(data.project.gallery[0].url, "/images/hero.jpg");
 
-  res = await call(ctx, "HEAD", pubUrl, { cookie: "", csrf: false });
-  assert.equal(res.status, 200);
-  assert.equal(res.headers.get("content-length"), String(bytes.byteLength));
-  assert.equal((await res.text()), "");
+  // The historical token endpoint serves nothing anymore.
+  res = await call(ctx, "GET", "/api/public/media/11111111-1111-4111-8111-111111111111.jpg", { cookie: "", csrf: false });
+  assert.equal(res.status, 404);
+  res = await call(ctx, "HEAD", "/api/public/media/11111111-1111-4111-8111-111111111111.jpg", { cookie: "", csrf: false });
+  assert.equal(res.status, 404);
 
   res = await call(ctx, "POST", `/api/admin/projects/${project.id}/unpublish`);
   assert.equal(res.status, 200);
-  res = await call(ctx, "GET", pubUrl, { cookie: "", csrf: false });
+  res = await call(ctx, "GET", "/api/public/projects/pub-media", { cookie: "", csrf: false });
   assert.equal(res.status, 404);
 
   res = await call(ctx, "POST", `/api/admin/projects/${project.id}/publish`);
   assert.equal(res.status, 200);
   res = await call(ctx, "DELETE", `/api/admin/projects/${project.id}`);
   assert.equal(res.status, 200);
-  res = await call(ctx, "GET", pubUrl, { cookie: "", csrf: false });
-  assert.equal(res.status, 404);
-});
-
-test("public delivery: malformed tokens, unknown, draft-only, scheduled article, missing object", async () => {
-  const ctx = await makeEnv();
-  const media = await uploadOk(ctx, pngBytes(), { filename: "p.png", contentType: "image/png" });
-  const token = media.object_key.slice("media/".length);
-  const uuid = token.split(".")[0];
-
-  const malformed = [
-    `/api/public/media/${token.toUpperCase()}`,
-    `/api/public/media/${uuid}-extra.png`,
-    `/api/public/media/${uuid.slice(0, -1)}5.png`, // version nibble tampered (still hex, version != 4 likely)
-    `/api/public/media/${uuid}.gif`,
-    `/api/public/media/${uuid}`,
-    `/api/public/media/media%2F${token}`,
-    `/api/public/media/11111111-1111-5111-8111-111111111111.jpg`,
-    `/api/public/media/not-a-token`,
-    `/api/public/media/22222222-2222-4222-8222-222222222222.png`, // well-formed, unknown
-  ];
-  for (const path of malformed) {
-    const res = await call(ctx, "GET", path, { cookie: "", csrf: false });
-    assert.equal(res.status, 404, path);
-    assert.deepEqual(await body(res), { error: "not_found" });
-  }
-
-  // Draft-only reference.
-  await createProjectOk(ctx, { slug: "draft-ref", title: "Draft", cover_media_id: media.id });
-  let res = await call(ctx, "GET", `/api/public/media/${token}`, { cookie: "", csrf: false });
+  res = await call(ctx, "GET", "/api/public/projects/pub-media", { cookie: "", csrf: false });
   assert.equal(res.status, 404);
 
-  // Scheduled article cover: still 404 until due.
+  // Scheduled article cover stays hidden until due, then resolves directly.
   const futureIso = new Date((NOW + 3600) * 1000).toISOString();
   res = await call(ctx, "POST", "/api/admin/articles", { json: { slug: "sched-cover", title: "S", body: "b", cover_media_id: media.id, published_at: futureIso } });
   const article = (await body(res)).article;
-  res = await call(ctx, "PATCH", `/api/admin/media/${media.id}`, { json: { alt_text: "Cover alt" } });
-  assert.equal(res.status, 200);
   res = await call(ctx, "POST", `/api/admin/articles/${article.id}/publish`);
   assert.equal(res.status, 200);
-  res = await call(ctx, "GET", `/api/public/media/${token}`, { cookie: "", csrf: false });
+  res = await call(ctx, "GET", "/api/public/articles/sched-cover", { cookie: "", csrf: false });
   assert.equal(res.status, 404);
-
   res = await call(ctx, "POST", `/api/admin/articles/${article.id}/unpublish`);
   res = await call(ctx, "PATCH", `/api/admin/articles/${article.id}`, { json: { published_at: "2020-01-01T00:00:00Z" } });
   assert.equal(res.status, 200);
   res = await call(ctx, "POST", `/api/admin/articles/${article.id}/publish`);
   assert.equal(res.status, 200);
-  res = await call(ctx, "GET", `/api/public/media/${token}`, { cookie: "", csrf: false });
+  res = await call(ctx, "GET", "/api/public/articles/sched-cover", { cookie: "", csrf: false });
   assert.equal(res.status, 200);
-  assert.equal(res.headers.get("content-type"), "image/png");
+  data = await body(res);
+  assert.equal(data.article.cover.url, "/images/hero.jpg");
+});
 
-  // Object vanishes from storage while still referenced -> safe 404.
-  ctx.r2.objects.delete(media.object_key);
-  res = await call(ctx, "GET", `/api/public/media/${token}`, { cookie: "", csrf: false });
-  assert.equal(res.status, 404);
+test("public token endpoint: malformed and well-formed tokens all fail closed 404", async () => {
+  const ctx = await makeEnv();
+  await registerSourceOk(ctx, { source: "/images/p.png" });
+  const paths = [
+    "/api/public/media/AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA.PNG",
+    "/api/public/media/11111111-1111-4111-8111-111111111111-extra.png",
+    "/api/public/media/11111111-1111-5111-8111-111111111111.jpg",
+    "/api/public/media/11111111-1111-4111-8111-111111111111.gif",
+    "/api/public/media/11111111-1111-4111-8111-111111111111",
+    "/api/public/media/media%2F11111111-1111-4111-8111-111111111111.jpg",
+    "/api/public/media/not-a-token",
+    "/api/public/media/22222222-2222-4222-8222-222222222222.png",
+  ];
+  for (const path of paths) {
+    const res = await call(ctx, "GET", path, { cookie: "", csrf: false });
+    assert.equal(res.status, 404, path);
+    assert.deepEqual(await body(res), { error: "not_found" });
+  }
 });
 
 test("media soft-delete gate, grace-period restore, list visibility", async () => {
@@ -1065,9 +1036,8 @@ test("media soft-delete gate, grace-period restore, list visibility", async () =
   assert.ok(data.media[0].deleted_at > 0);
   assert.equal(data.media[0].purge_eligible_at, data.media[0].deleted_at + 2592000);
 
-  // Public delivery dead too (deleted media never resolves).
-  const token = media.object_key.slice("media/".length);
-  res = await call(ctx, "GET", `/api/public/media/${token}`, { cookie: "", csrf: false });
+  // Public resolution dead too (deleted media never resolves).
+  res = await call(ctx, "GET", "/api/public/media/11111111-1111-4111-8111-111111111111.jpg", { cookie: "", csrf: false });
   assert.equal(res.status, 404);
   res = await call(ctx, "GET", `/api/admin/projects/${project.id}`);
   data = await body(res);
@@ -1136,12 +1106,29 @@ test("admin media management: list filters, referenced_by, content, PATCH metada
   res = await call(ctx, "GET", `/api/admin/media/${webp.id}`);
   assert.equal((await body(res)).media.referenced_by, "none");
 
-  // Authenticated content delivery.
+  // Authenticated content endpoint redirects to the registered source.
   res = await call(ctx, "GET", `/api/admin/media/${png.id}/content`);
-  assert.equal(res.status, 200);
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get("location"), png.source_url);
   assert.equal(res.headers.get("cache-control"), "private, no-store");
-  assert.equal(res.headers.get("content-type"), "image/png");
-  assert.deepEqual([...new Uint8Array(await res.arrayBuffer())], [...pngBytes()]);
+  assert.equal((await res.text()), "");
+
+  // Legacy r2 row (metadata preserved, no byte store): listed with the
+  // historical token URL shape, but content delivery fails closed.
+  const legacy = {
+    id: 900, object_key: "media/33333333-3333-4333-8333-333333333333.png",
+    display_name: "legacy.png", content_type: "image/png", size_bytes: 4321,
+    alt_text: "Legacy alt", caption: "", source_kind: "r2", source_url: null,
+    created_at: NOW, updated_at: NOW, deleted_at: null,
+  };
+  ctx.db.media.push(legacy);
+  ctx.db.nextMediaId = Math.max(ctx.db.nextMediaId, 901);
+  res = await call(ctx, "GET", `/api/admin/media/${legacy.id}`);
+  const legacyData = (await body(res)).media;
+  assert.equal(legacyData.source_kind, "r2");
+  assert.equal(legacyData.url, "/api/public/media/33333333-3333-4333-8333-333333333333.png");
+  res = await call(ctx, "GET", `/api/admin/media/${legacy.id}/content`);
+  assert.equal(res.status, 404);
 
   // PATCH metadata: allowlist, audit fields in spec order, validation.
   res = await call(ctx, "PATCH", `/api/admin/media/${webp.id}`, { json: { display_name: "Gamma renamed", caption: "cap", alt_text: "Gamma alt" } });
@@ -1169,15 +1156,14 @@ test("admin media management: list filters, referenced_by, content, PATCH metada
   assert.equal(res.status, 404);
 });
 
-test("media upload rate limit trips (429) under media_upload scope", async () => {
-  const ctx = await makeEnv({ MEDIA_UPLOAD_LIMIT: "2" });
+test("media register rate limit trips (429) under media_register scope", async () => {
+  const ctx = await makeEnv({ MEDIA_REGISTER_LIMIT: "2" });
   await uploadOk(ctx, jpegBytes());
   await uploadOk(ctx, jpegBytes());
-  const res = await upload(ctx, { parts: [filePart(jpegBytes())] });
+  const res = await call(ctx, "POST", "/api/admin/media", { json: { source: "/images/third.jpg" } });
   assert.equal(res.status, 429);
   assert.equal((await body(res)).error, "rate_limited");
   assert.equal(ctx.db.media.length, 2);
-  assert.equal(ctx.r2.objects.size, 2);
 });
 
 test("deleted media never leaks into public serializers (dangling draft refs)", async () => {

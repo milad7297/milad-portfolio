@@ -162,7 +162,7 @@ class FakeDB {
     if (sql.includes("content_type = ?")) { const t = p[idx++]; rows = rows.filter((r) => r.content_type === t); }
     if (sql.includes("LIKE")) {
       const raw = unescapeLikePattern(p[idx]).toLowerCase();
-      rows = rows.filter((r) => `${r.display_name} ${r.object_key}`.toLowerCase().includes(raw));
+      rows = rows.filter((r) => `${r.display_name} ${r.object_key} ${r.source_url ?? ""}`.toLowerCase().includes(raw));
     }
     if (sql.includes("NOT EXISTS (SELECT 1 FROM projects")) {
       rows = rows.filter((r) => {
@@ -320,17 +320,21 @@ class FakeDB {
       return { success: true, meta: { changes: 1, last_row_id: row.id } };
     }
     if (sql.includes("INSERT INTO media") && sql.includes("SELECT")) {
-      // Replace conditional insert: binds = 8 value params, then oldId, marker.
-      const oldForInsert = this.media.find((r) => r.id === p[8]);
-      if (!oldForInsert || oldForInsert.deleted_at || oldForInsert.updated_at !== p[9]) {
+      // Replace conditional insert: binds = 10 value params, then oldId, marker.
+      const oldForInsert = this.media.find((r) => r.id === p[10]);
+      if (!oldForInsert || oldForInsert.deleted_at || oldForInsert.updated_at !== p[11]) {
         return { success: true, meta: { changes: 0, last_row_id: 0 } };
       }
       const row = {
         id: this.nextMediaId++, object_key: p[0], display_name: p[1], content_type: p[2],
-        size_bytes: p[3], alt_text: p[4], caption: p[5], created_at: p[6], updated_at: p[7], deleted_at: null,
+        size_bytes: p[3], alt_text: p[4], caption: p[5], source_kind: p[6], source_url: p[7],
+        created_at: p[8], updated_at: p[9], deleted_at: null,
       };
       if (this.media.some((m) => m.object_key === row.object_key)) {
         throw new Error("UNIQUE constraint failed: media.object_key");
+      }
+      if (row.source_url && this.media.some((m) => m.source_url === row.source_url)) {
+        throw new Error("UNIQUE constraint failed: media.source_url");
       }
       this.media.push(row);
       this.lastInsertId = row.id;
@@ -343,6 +347,9 @@ class FakeDB {
       cols.forEach((c, i) => { row[c] = vals[i]; });
       if (this.media.some((m) => m.object_key === row.object_key)) {
         throw new Error("UNIQUE constraint failed: media.object_key");
+      }
+      if (row.source_url && this.media.some((m) => m.source_url === row.source_url)) {
+        throw new Error("UNIQUE constraint failed: media.source_url");
       }
       this.media.push(row);
       this.lastInsertId = row.id;
@@ -695,6 +702,10 @@ class FakeDB {
       return hit ? { hit: 1 } : null;
     }
     if (sql.includes("FROM media")) {
+      if (sql.includes("source_url = ?") && sql.includes("object_key = ?")) {
+        const row = this.media.find((r) => r.object_key === p[0] || r.source_url === p[1]);
+        return row ? { id: row.id } : null;
+      }
       if (sql.includes("object_key = ?")) {
         let row = this.media.find((r) => r.object_key === p[0]);
         if (row && sql.includes("deleted_at IS NULL") && row.deleted_at) row = undefined;
@@ -781,73 +792,21 @@ class FakeDB {
   }
 }
 
-// In-memory R2 test double (deterministic; NOT real R2).
-class FakeR2 {
-  constructor() {
-    this.objects = new Map();
-    this.failPut = false;
-    this.failDelete = false;
-    this.puts = 0;
-    this.deletes = 0;
-  }
-  async put(key, body, opts = {}) {
-    if (this.failPut) throw new Error("simulated R2 put failure");
-    if (opts?.onlyIf?.etagDoesNotMatch === "*" && this.objects.has(key)) return null;
-    const bytes = body instanceof Uint8Array ? Uint8Array.from(body) : new Uint8Array(await new Response(body).arrayBuffer());
-    this.objects.set(key, {
-      bytes,
-      contentType: opts?.httpMetadata?.contentType || null,
-      etag: `"fake-${this.objects.size}-${key}"`,
-    });
-    this.puts += 1;
-    return {};
-  }
-  async get(key) {
-    const entry = this.objects.get(key);
-    if (!entry) return null;
-    return {
-      etag: entry.etag,
-      httpMetadata: { contentType: entry.contentType },
-      arrayBuffer: async () => Uint8Array.from(entry.bytes).buffer,
-    };
-  }
-  async delete(key) {
-    this.deletes += 1;
-    if (this.failDelete) throw new Error("simulated R2 delete failure");
-    this.objects.delete(key);
-    return {};
-  }
-  async head(key) {
-    const entry = this.objects.get(key);
-    if (!entry) return null;
-    return { key, size: entry.bytes.byteLength, etag: entry.etag, uploaded: entry.uploaded ?? null, httpMetadata: { contentType: entry.contentType } };
-  }
-  async list({ limit = 1000, cursor } = {}) {
-    const keys = [...this.objects.keys()].sort();
-    const start = cursor ? Number.parseInt(cursor, 10) || 0 : 0;
-    const slice = keys.slice(start, start + limit);
-    const end = start + slice.length;
-    return {
-      objects: slice.map((key) => ({ key, size: this.objects.get(key).bytes.byteLength, uploaded: this.objects.get(key).uploaded ?? null })),
-      truncated: end < keys.length,
-      cursor: end < keys.length ? String(end) : null,
-    };
-  }
-}
-
 // ------------------------------------------------------------ test plumbing
 async function makeEnv(extra = {}) {
   const db = new FakeDB();
-  const r2 = new FakeR2();
+  // Deliberately NO MEDIA/storage binding anywhere in this suite: the
+  // R2-free backend must work with only DB + secrets (plus ASSETS hooks
+  // a test chooses to stub).
   const env = {
-    DB: db, MEDIA: r2, ORIGIN,
+    DB: db, ORIGIN,
     SESSION_SECRET: "test-session-secret-0123456789",
     IP_HASH_SECRET: "test-ip-hash-secret",
     RP_ID: "example.test",
     ...extra,
   };
   const full = await createSession(db, env, { userId: 1, kind: "full" });
-  return { db, env, full, r2 };
+  return { db, env, full };
 }
 
 function headers(ctx, { csrf = true, cookie = null, origin = ORIGIN } = {}) {
@@ -948,9 +907,31 @@ async function uploadTo(ctx, path, { parts, boundary = "----phase4boundary", con
 
 const upload = (ctx, opts) => uploadTo(ctx, "/api/admin/media", opts);
 
-async function uploadOk(ctx, bytes, opts = {}) {
-  const res = await upload(ctx, { parts: [filePart(bytes, opts)] });
-  assert.equal(res.status, 201, `upload failed: ${res.status} ${await res.clone().text()}`);
+let registerCounter = 0;
+// Historical helper name kept for downstream tests: registers a unique
+// repository asset path instead of uploading bytes. First argument is
+// ignored (call-site compatibility); opts.filename sets display name/ext.
+async function uploadOk(ctx, _bytes, opts = {}) {
+  const ext = opts.filename?.match(/\.(jpe?g|png|webp)$/i)?.[1]?.toLowerCase()
+    || (opts.contentType === "image/png" ? "png" : opts.contentType === "image/webp" ? "webp" : "jpg");
+  registerCounter += 1;
+  const json = { source: opts.source ?? `/images/reg-${registerCounter}.${ext}` };
+  if (opts.display_name ?? opts.filename) json.display_name = opts.display_name ?? opts.filename;
+  if (opts.alt_text !== undefined) json.alt_text = opts.alt_text;
+  if (opts.caption !== undefined) json.caption = opts.caption;
+  const res = await call(ctx, "POST", "/api/admin/media", { json });
+  assert.equal(res.status, 201, `register failed: ${res.status} ${await res.clone().text()}`);
+  return (await body(res)).media;
+}
+
+// JSON replace-by-source call (the current replace contract).
+async function replaceSource(ctx, id, source, extra = {}) {
+  return call(ctx, "POST", `/api/admin/media/${id}/replace`, { json: { source, ...extra } });
+}
+
+async function replaceOk(ctx, id, source, extra = {}) {
+  const res = await replaceSource(ctx, id, source, extra);
+  assert.equal(res.status, 201, `replace failed: ${res.status} ${await res.clone().text()}`);
   return (await body(res)).media;
 }
 
@@ -964,51 +945,52 @@ function auditOf(ctx, action) {
 }
 
 // ---------------------------------------------------------------------- F1
-test("F1: R2 put failure stores nothing (no row, no audit, no object)", async () => {
+test("F1: invalid source stores nothing (no row, no audit)", async () => {
   const ctx = await makeEnv();
-  ctx.r2.failPut = true;
-  const res = await upload(ctx, { parts: [filePart(jpegBytes())] });
-  assert.equal(res.status, 500);
-  assert.equal((await body(res)).error, "storage_error");
+  const res = await call(ctx, "POST", "/api/admin/media", { json: { source: "/images/evil.svg" } });
+  assert.equal(res.status, 400);
+  assert.equal((await body(res)).error, "invalid_source");
   assert.equal(ctx.db.media.length, 0);
   assert.equal(ctx.db.audit.length, 0);
-  assert.equal(ctx.r2.objects.size, 0);
 });
 
-test("F1: D1 batch failure compensates the R2 object (commit-scoped compensation)", async () => {
+test("F1: D1 batch failure stores nothing (atomic row+audit register)", async () => {
   const ctx = await makeEnv();
   ctx.db.failAuditInsert = true;
-  const res = await upload(ctx, { parts: [filePart(jpegBytes())] });
+  const res = await call(ctx, "POST", "/api/admin/media", { json: { source: "/images/atomic.jpg" } });
   assert.equal(res.status, 500);
   assert.equal(ctx.db.media.length, 0);
   assert.equal(ctx.db.audit.length, 0);
-  assert.equal(ctx.r2.objects.size, 0, "object compensated after commit failure");
-  assert.ok(ctx.r2.deletes >= 1);
+  ctx.db.failAuditInsert = false;
+  const ok = await call(ctx, "POST", "/api/admin/media", { json: { source: "/images/atomic.jpg" } });
+  assert.equal(ok.status, 201);
+  assert.equal(ctx.db.media.length, 1);
 });
 
-test("F1: compensation-delete failure leaves a DB-less orphan (documented, unreachable)", async () => {
+test("F1: orphan endpoints no longer exist (404, rows intact, no audit)", async () => {
   const ctx = await makeEnv();
-  ctx.db.failAuditInsert = true;
-  ctx.r2.failDelete = true;
-  const res = await upload(ctx, { parts: [filePart(jpegBytes())] });
-  assert.equal(res.status, 500);
-  assert.equal(ctx.db.media.length, 0, "no DB row points at the orphan");
-  assert.equal(ctx.db.audit.length, 0);
-  assert.equal(ctx.r2.objects.size, 1, "orphan remains only in the bucket (inventory reconciliation)");
+  const kept = await uploadOk(ctx, jpegBytes(), { filename: "kept.jpg" });
+  const auditsBefore = ctx.db.audit.length;
+  let res = await call(ctx, "GET", "/api/admin/media/orphans");
+  assert.equal(res.status, 404);
+  res = await call(ctx, "DELETE", "/api/admin/media/orphans", { json: { object_key: kept.object_key } });
+  assert.equal(res.status, 404);
+  assert.equal(ctx.db.media.length, 1);
+  assert.equal(ctx.db.media[0].id, kept.id);
+  assert.equal(ctx.db.audit.length, auditsBefore, "no orphan audit can be written");
 });
 
-test("F1: post-commit refetch failure never deletes the committed object", async () => {
+test("F1: post-commit refetch failure still returns the committed registration", async () => {
   const ctx = await makeEnv();
   ctx.db.failNextMediaById = true;
-  const res = await upload(ctx, { parts: [filePart(jpegBytes())] });
+  const res = await call(ctx, "POST", "/api/admin/media", { json: { source: "/images/refetch.jpg" } });
   assert.equal(res.status, 201, "response built from known inserted values");
   const data = await body(res);
   assert.equal(ctx.db.media.length, 1);
   assert.equal(data.media.id, ctx.db.media[0].id);
-  assert.equal(data.media.object_key, ctx.db.media[0].object_key);
-  assert.equal(ctx.r2.objects.size, 1, "committed object must survive");
-  assert.equal(ctx.r2.deletes, 0, "no compensation after successful commit");
-  assert.equal(auditOf(ctx, "media_uploaded").length, 1);
+  assert.equal(data.media.object_key, "/images/refetch.jpg");
+  assert.equal(data.media.source_url, "/images/refetch.jpg");
+  assert.equal(auditOf(ctx, "media_registered").length, 1);
 });
 
 // ---------------------------------------------------------------------- F2
@@ -1104,76 +1086,57 @@ test("F3: __proto__/constructor keys rejected as unknown fields, no pollution", 
 });
 
 // ---------------------------------------------------------------------- F4
-test("F4: multipart gate edges (Content-Length, boundary, exact caps, concurrency)", async () => {
+test("F4: multipart rejected before parsing (501); concurrent registers both land", async () => {
   const ctx = await makeEnv();
   const good = [filePart(jpegBytes())];
 
-  let res = await upload(ctx, { parts: good, contentLength: null });
-  assert.equal(res.status, 400);
-  assert.equal((await body(res)).error, "content_length_required");
+  for (const variant of [
+    { parts: good, contentLength: null },
+    { parts: good, contentLength: "12.5" },
+    { parts: good, contentLength: 11534337 },
+    { parts: good, contentType: "multipart/form-data; boundary=----phase4boundary; boundary=----phase4boundary" },
+    { parts: good, contentType: 'multipart/form-data; boundary="----phase4boundary"' },
+  ]) {
+    const res = await upload(ctx, variant);
+    assert.equal(res.status, 501, `multipart variant: ${res.status}`);
+    assert.equal((await body(res)).error, "upload_not_supported");
+  }
+  assert.equal(ctx.db.media.length, 0, "no multipart body ever creates a row");
 
-  res = await upload(ctx, { parts: good, contentLength: "12.5" });
-  assert.equal(res.status, 400);
-  assert.equal((await body(res)).error, "invalid_content_length");
-
-  res = await upload(ctx, { parts: good, contentLength: 11534337 });
-  assert.equal(res.status, 413);
-  assert.equal((await body(res)).error, "payload_too_large");
-
-  res = await upload(ctx, {
-    parts: good,
-    contentType: "multipart/form-data; boundary=----phase4boundary; boundary=----phase4boundary",
-  });
-  assert.equal(res.status, 400);
-  assert.equal((await body(res)).error, "invalid_multipart");
-  assert.equal(ctx.r2.puts, 0, "no R2 write before the gate passes");
-
-  // Quoted boundary is accepted.
-  res = await upload(ctx, {
-    parts: good,
-    contentType: 'multipart/form-data; boundary="----phase4boundary"',
-  });
-  assert.equal(res.status, 201, `quoted boundary rejected: ${res.status}`);
-
-  // Exactly 10 MiB file accepted.
-  const exact = jpegBytes(10485760 - 3);
-  const ok = await uploadOk(ctx, exact, { filename: "exact.jpg" });
-  assert.equal(ok.size_bytes, 10485760);
-
-  // Concurrent near-max uploads both land consistently.
+  // Concurrent registrations of distinct sources both land with audits.
   const [r1, r2] = await Promise.all([
-    upload(ctx, { parts: [filePart(jpegBytes(9 * 1024 * 1024), { filename: "c1.jpg" })] }),
-    upload(ctx, { parts: [filePart(jpegBytes(9 * 1024 * 1024), { filename: "c2.jpg" })] }),
+    call(ctx, "POST", "/api/admin/media", { json: { source: "/images/concurrent-1.jpg" } }),
+    call(ctx, "POST", "/api/admin/media", { json: { source: "/images/concurrent-2.jpg" } }),
   ]);
   assert.equal(r1.status, 201);
   assert.equal(r2.status, 201);
-  assert.equal(ctx.db.media.length, 4);
-  assert.equal(ctx.r2.objects.size, 4);
-  assert.equal(auditOf(ctx, "media_uploaded").length, 4);
+  assert.equal(ctx.db.media.length, 2);
+  assert.equal(auditOf(ctx, "media_registered").length, 2);
 });
 
 // ---------------------------------------------------------------------- F5
-test("F5: media GET/HEAD carry HSTS alongside no-store", async () => {
+test("F5: admin content redirect carries HSTS + private no-store; public token 404s carry the same", async () => {
   const ctx = await makeEnv();
   const media = await uploadOk(ctx, jpegBytes());
   await setAltOk(ctx, media.id, "HSTS alt");
   const project = await createProjectOk(ctx, { slug: "hsts-proj", title: "HSTS", cover_media_id: media.id });
   const pub = await call(ctx, "POST", `/api/admin/projects/${project.id}/publish`);
   assert.equal(pub.status, 200);
-  const token = media.object_key.slice("media/".length);
+  const tokenPath = "/api/public/media/11111111-1111-4111-8111-111111111111.jpg";
 
-  let res = await call(ctx, "GET", `/api/public/media/${token}`, { cookie: "", csrf: false });
-  assert.equal(res.status, 200);
+  let res = await call(ctx, "GET", tokenPath, { cookie: "", csrf: false });
+  assert.equal(res.status, 404);
   assert.equal(res.headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
   assert.equal(res.headers.get("cache-control"), "no-store");
 
-  res = await call(ctx, "HEAD", `/api/public/media/${token}`, { cookie: "", csrf: false });
-  assert.equal(res.status, 200);
+  res = await call(ctx, "HEAD", tokenPath, { cookie: "", csrf: false });
+  assert.equal(res.status, 404);
   assert.equal(res.headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
   assert.equal(res.headers.get("cache-control"), "no-store");
 
   res = await call(ctx, "GET", `/api/admin/media/${media.id}/content`);
-  assert.equal(res.status, 200);
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get("location"), media.source_url);
   assert.equal(res.headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
   assert.equal(res.headers.get("cache-control"), "private, no-store");
 });
@@ -1365,7 +1328,7 @@ test("purge: media grace + references + step-up, DB-first ordering under race", 
   res = await call(ctx, "POST", `/api/admin/media/${media.id}/purge`);
   assert.equal(res.status, 200);
   assert.equal(ctx.db.media.length, 0);
-  assert.equal(ctx.r2.objects.size, 0, "object deleted after row removal");
+  assert.equal(ctx.db.media.length, 0);
   assert.equal(auditOf(ctx, "media_purged").length, 1);
 
   // Step-up consumed: a second aged media needs a fresh grant.
@@ -1387,7 +1350,7 @@ test("purge: media grace + references + step-up, DB-first ordering under race", 
   assert.equal(res.status, 409);
   assert.equal((await body(res)).error, "media_in_use");
   assert.equal(ctx.db.media.some((m) => m.id === m3.id), true);
-  assert.equal(ctx.r2.objects.has(m3.object_key), true);
+  assert.equal(ctx.db.media.some((m) => m.id === m3.id), true);
   // Grant unconsumed by the refusal: unreference then purge succeeds.
   assert.equal((await call(ctx, "DELETE", `/api/admin/projects/${project.id}`)).status, 200);
   res = await call(ctx, "POST", `/api/admin/media/${m3.id}/purge`);
@@ -1407,7 +1370,7 @@ test("purge: media grace + references + step-up, DB-first ordering under race", 
   assert.equal(res.status, 409);
   assert.equal((await body(res)).error, "not_soft_deleted");
   assert.equal(ctx.db.media.some((m) => m.id === m4.id), true);
-  assert.equal(ctx.r2.objects.has(m4.object_key), true, "DB-first order: object survives lost race");
+  assert.equal(ctx.db.media.some((m) => m.id === m4.id), true, "row survives lost race");
   assert.equal(auditOf(ctx, "media_purged").length, purgedBefore);
 });
 
@@ -1423,16 +1386,13 @@ test("replace: draft references repoint atomically, alt/caption inherited, no st
     slug: "replace-draft", title: "ReplaceDraft", cover_media_id: oldMedia.id, gallery: [oldMedia.id, other.id],
   });
 
-  const res = await uploadTo(ctx, `/api/admin/media/${oldMedia.id}/replace`, {
-    parts: [filePart(pngBytes(), { filename: "new.png", contentType: "image/png" })],
-  });
-  assert.equal(res.status, 201, `replace failed: ${res.status} ${await res.clone().text()}`);
-  const data = await body(res);
-  const fresh = data.media;
-  assert.equal(data.replaced_media_id, oldMedia.id);
+  const fresh = await replaceOk(ctx, oldMedia.id, "/images/new.png");
   assert.equal(fresh.alt_text, "Old alt", "alt inherited across replacement");
   assert.equal(fresh.caption, "Old caption");
   assert.equal(fresh.content_type, "image/png");
+  assert.equal(fresh.source_kind, "asset");
+  assert.equal(fresh.source_url, "/images/new.png");
+  assert.equal(fresh.display_name, "new.png");
 
   const storedProject = ctx.db.projects.find((p) => p.id === project.id);
   assert.equal(storedProject.cover_media_id, fresh.id);
@@ -1440,8 +1400,7 @@ test("replace: draft references repoint atomically, alt/caption inherited, no st
 
   const oldRow = ctx.db.media.find((m) => m.id === oldMedia.id);
   assert.ok(oldRow.deleted_at > 0, "old media soft-deleted in same batch");
-  assert.equal(ctx.r2.objects.has(oldMedia.object_key), true, "old object retained until purge");
-  assert.equal(ctx.r2.objects.has(fresh.object_key), true);
+  assert.equal(oldRow.object_key, oldMedia.object_key, "old row metadata retained until purge");
 
   const audits = auditOf(ctx, "media_replaced");
   assert.equal(audits.length, 1);
@@ -1449,77 +1408,68 @@ test("replace: draft references repoint atomically, alt/caption inherited, no st
   assert.deepEqual(JSON.parse(audits[0].metadata), { old_id: oldMedia.id, new_id: fresh.id });
 });
 
-test("replace: published references require step-up; public delivery follows the new media", async () => {
+test("replace: published references require step-up; public serializer follows the new media", async () => {
   const ctx = await makeEnv();
   const oldMedia = await uploadOk(ctx, jpegBytes(), { filename: "pub-old.jpg" });
   await setAltOk(ctx, oldMedia.id, "Published cover");
   const project = await createProjectOk(ctx, { slug: "replace-pub", title: "ReplacePub", cover_media_id: oldMedia.id });
   assert.equal((await call(ctx, "POST", `/api/admin/projects/${project.id}/publish`)).status, 200);
 
-  const putsBefore = ctx.r2.puts;
-  let res = await uploadTo(ctx, `/api/admin/media/${oldMedia.id}/replace`, {
-    parts: [filePart(pngBytes(), { filename: "pub-new.png", contentType: "image/png" })],
-  });
+  const rowsBefore = ctx.db.media.length;
+  let res = await replaceSource(ctx, oldMedia.id, "/images/pub-new.png");
   assert.equal(res.status, 403);
   assert.equal((await body(res)).error, "step_up_required");
-  assert.equal(ctx.r2.puts, putsBefore, "nothing uploaded without step-up");
+  assert.equal(ctx.db.media.length, rowsBefore, "nothing registered without step-up");
   assert.equal(ctx.db.projects[0].cover_media_id, oldMedia.id);
 
   await grantStepUp(ctx);
-  const newBytes = pngBytes(128);
-  res = await uploadTo(ctx, `/api/admin/media/${oldMedia.id}/replace`, {
-    parts: [filePart(newBytes, { filename: "pub-new.png", contentType: "image/png" })],
-  });
-  assert.equal(res.status, 201, `replace failed: ${res.status} ${await res.clone().text()}`);
-  const fresh = (await body(res)).media;
+  const fresh = await replaceOk(ctx, oldMedia.id, "/images/pub-new.png");
   assert.equal(ctx.db.projects[0].cover_media_id, fresh.id);
 
-  const newToken = fresh.object_key.slice("media/".length);
-  res = await call(ctx, "GET", `/api/public/media/${newToken}`, { cookie: "", csrf: false });
+  res = await call(ctx, "GET", "/api/public/projects/replace-pub", { cookie: "", csrf: false });
   assert.equal(res.status, 200);
-  assert.deepEqual([...new Uint8Array(await res.arrayBuffer())], [...newBytes]);
+  assert.equal((await body(res)).project.cover.url, "/images/pub-new.png", "public cover follows the replacement");
 
-  const oldToken = oldMedia.object_key.slice("media/".length);
-  res = await call(ctx, "GET", `/api/public/media/${oldToken}`, { cookie: "", csrf: false });
-  assert.equal(res.status, 404, "superseded media no longer delivered");
+  // Superseded record resolves nowhere public anymore.
+  const oldTokenRes = await call(ctx, "GET", "/api/public/media/11111111-1111-4111-8111-111111111111.jpg", { cookie: "", csrf: false });
+  assert.equal(oldTokenRes.status, 404);
 });
 
-test("replace: DB failure compensates the new object; old media and refs untouched", async () => {
+test("replace: DB failure applies nothing; old media and refs untouched", async () => {
   const ctx = await makeEnv();
   const oldMedia = await uploadOk(ctx, jpegBytes(), { filename: "keep-old.jpg" });
   await createProjectOk(ctx, { slug: "replace-fail", title: "ReplaceFail", cover_media_id: oldMedia.id });
-  const objectsBefore = ctx.r2.objects.size;
 
   ctx.db.failAuditInsert = true;
-  const res = await uploadTo(ctx, `/api/admin/media/${oldMedia.id}/replace`, {
-    parts: [filePart(pngBytes(), { filename: "doomed.png", contentType: "image/png" })],
-  });
+  const res = await replaceSource(ctx, oldMedia.id, "/images/doomed.png");
   assert.equal(res.status, 500);
   ctx.db.failAuditInsert = false;
-  assert.equal(ctx.r2.objects.size, objectsBefore, "new object compensated");
   assert.equal(ctx.db.media.find((m) => m.id === oldMedia.id).deleted_at, null);
   assert.equal(ctx.db.projects[0].cover_media_id, oldMedia.id);
   assert.equal(auditOf(ctx, "media_replaced").length, 0);
   assert.equal(ctx.db.media.length, 1, "no new media row");
 });
 
-test("replace: soft-deleted target -> 404; bad type -> 415 with nothing changed", async () => {
+test("replace: soft-deleted target -> 404; invalid source -> 400; multipart -> 501, nothing changed", async () => {
   const ctx = await makeEnv();
   const oldMedia = await uploadOk(ctx, jpegBytes(), { filename: "gone.jpg" });
   assert.equal((await call(ctx, "DELETE", `/api/admin/media/${oldMedia.id}`)).status, 200);
-  let res = await uploadTo(ctx, `/api/admin/media/${oldMedia.id}/replace`, {
-    parts: [filePart(pngBytes(), { filename: "x.png", contentType: "image/png" })],
-  });
+  let res = await replaceSource(ctx, oldMedia.id, "/images/x.png");
   assert.equal(res.status, 404);
 
   const live = await uploadOk(ctx, jpegBytes(), { filename: "live.jpg" });
-  const putsBefore = ctx.r2.puts;
-  const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+  const rowsBefore = ctx.db.media.length;
+  res = await replaceSource(ctx, live.id, "/images/x.svg");
+  assert.equal(res.status, 400);
+  assert.equal((await body(res)).error, "invalid_source");
+
   res = await uploadTo(ctx, `/api/admin/media/${live.id}/replace`, {
-    parts: [filePart(svg, { filename: "x.svg", contentType: "image/svg+xml" })],
+    parts: [filePart(pngBytes(), { filename: "x.png", contentType: "image/png" })],
   });
-  assert.equal(res.status, 415);
-  assert.equal(ctx.r2.puts, putsBefore);
+  assert.equal(res.status, 501);
+  assert.equal((await body(res)).error, "upload_not_supported");
+
+  assert.equal(ctx.db.media.length, rowsBefore);
   assert.equal(ctx.db.media.find((m) => m.id === live.id).deleted_at, null);
 });
 
@@ -1761,37 +1711,30 @@ test("L1: concurrent media purge loser writes no duplicate audit", async () => {
   await grantStepUp(ctx);
   ctx.db.beforeBatch = (db) => {
     db.media.splice(db.media.findIndex((m) => m.id === media.id), 1);
-    ctx.r2.objects.delete(media.object_key);
     db.audit.push({ id: db.nextAuditId++, actor_user_id: 1, action: "media_purged", target_type: "media", target_id: media.id, metadata: "{}", created_at: NOW });
   };
   const res = await call(ctx, "POST", `/api/admin/media/${media.id}/purge`);
   assert.equal(res.status, 409);
   assert.equal((await body(res)).error, "conflict");
   assert.equal(auditOf(ctx, "media_purged").length, 1);
-  assert.equal(ctx.r2.objects.size, 0);
 });
 
-test("L4: replace validates upload before consuming step-up (bad file keeps grant)", async () => {
+test("L4: replace validates source before consuming step-up (bad source keeps grant)", async () => {
   const ctx = await makeEnv();
   const oldMedia = await uploadOk(ctx, jpegBytes(), { filename: "l4-old.jpg" });
   await setAltOk(ctx, oldMedia.id, "L4 alt");
   const project = await createProjectOk(ctx, { slug: "l4-proj", title: "L4", cover_media_id: oldMedia.id });
   assert.equal((await call(ctx, "POST", `/api/admin/projects/${project.id}/publish`)).status, 200);
   await grantStepUp(ctx);
-  const putsBefore = ctx.r2.puts;
-  const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
-  let res = await uploadTo(ctx, `/api/admin/media/${oldMedia.id}/replace`, {
-    parts: [filePart(svg, { filename: "bad.svg", contentType: "image/svg+xml" })],
-  });
-  assert.equal(res.status, 415);
-  assert.equal(ctx.r2.puts, putsBefore, "nothing put for invalid replacement");
+  const rowsBefore = ctx.db.media.length;
+  let res = await replaceSource(ctx, oldMedia.id, "javascript:alert(1)//x.png");
+  assert.equal(res.status, 400);
+  assert.equal((await body(res)).error, "invalid_source");
+  assert.equal(ctx.db.media.length, rowsBefore, "nothing registered for invalid replacement");
   assert.equal(ctx.db.projects[0].cover_media_id, oldMedia.id);
   // Grant unconsumed: the valid published replace succeeds with no re-grant.
-  res = await uploadTo(ctx, `/api/admin/media/${oldMedia.id}/replace`, {
-    parts: [filePart(pngBytes(), { filename: "good.png", contentType: "image/png" })],
-  });
-  assert.equal(res.status, 201, `valid replace after refused one failed: ${res.status}`);
-  assert.equal(ctx.db.projects[0].cover_media_id, (await body(res)).media.id);
+  const fresh = await replaceOk(ctx, oldMedia.id, "/images/good.png");
+  assert.equal(ctx.db.projects[0].cover_media_id, fresh.id);
 });
 
 test("L3: publish racing replace pre-check is caught by the in-batch claim (403, no partial writes)", async () => {
@@ -1802,69 +1745,50 @@ test("L3: publish racing replace pre-check is caught by the in-batch claim (403,
   // No step-up grant: at pre-check the reference is draft, so none is
   // required — but the publish lands before the batch executes.
   ctx.db.beforeBatch = (db) => { db.projects.find((p) => p.id === project.id).status = "published"; };
-  let res = await uploadTo(ctx, `/api/admin/media/${oldMedia.id}/replace`, {
-    parts: [filePart(pngBytes(), { filename: "l3-new.png", contentType: "image/png" })],
-  });
+  let res = await replaceSource(ctx, oldMedia.id, "/images/l3-new.png");
   assert.equal(res.status, 403, `claim race not caught: ${res.status} ${await res.clone().text()}`);
   assert.equal((await body(res)).error, "step_up_required");
   assert.equal(ctx.db.media.length, 1, "no new media row from the denied claim");
   assert.equal(ctx.db.projects[0].cover_media_id, oldMedia.id, "published reference untouched");
   assert.equal(ctx.db.media[0].deleted_at, null, "old media not soft-deleted");
   assert.equal(auditOf(ctx, "media_replaced").length, 0);
-  assert.equal(ctx.r2.objects.size, 1, "put object compensated, only the old object remains");
   // With a grant, the same replace now legitimately repoints the published ref.
   await grantStepUp(ctx);
-  res = await uploadTo(ctx, `/api/admin/media/${oldMedia.id}/replace`, {
-    parts: [filePart(pngBytes(), { filename: "l3-new.png", contentType: "image/png" })],
-  });
-  assert.equal(res.status, 201);
-  assert.equal(ctx.db.projects[0].cover_media_id, (await body(res)).media.id);
+  const fresh = await replaceOk(ctx, oldMedia.id, "/images/l3-new.png");
+  assert.equal(ctx.db.projects[0].cover_media_id, fresh.id);
 });
 
-test("L5: media purge with missing MEDIA binding -> 500 config_error before destructive work, grant kept", async () => {
+test("L5: media purge needs no storage binding (metadata-only purge)", async () => {
   const ctx = await makeEnv();
+  assert.equal(ctx.env.MEDIA, undefined, "no storage binding configured at all");
   const media = await uploadOk(ctx, jpegBytes(), { filename: "l5-nobind.jpg" });
   assert.equal((await call(ctx, "DELETE", `/api/admin/media/${media.id}`)).status, 200);
   ctx.db.media.find((m) => m.id === media.id).deleted_at = NOW - 31 * 86400;
   await grantStepUp(ctx);
-  const savedMedia = ctx.env.MEDIA;
-  delete ctx.env.MEDIA;
-  let res;
-  try {
-    res = await call(ctx, "POST", `/api/admin/media/${media.id}/purge`);
-  } finally {
-    ctx.env.MEDIA = savedMedia;
-  }
-  assert.equal(res.status, 500);
-  assert.equal((await body(res)).error, "config_error");
-  assert.equal(ctx.db.media.some((m) => m.id === media.id), true, "row survives config refusal");
-  assert.equal(ctx.r2.objects.has(media.object_key), true, "object survives config refusal");
-  assert.equal(auditOf(ctx, "media_purged").length, 0);
-  // Grant not consumed by the refusal: purge now succeeds without re-grant.
-  res = await call(ctx, "POST", `/api/admin/media/${media.id}/purge`);
-  assert.equal(res.status, 200);
-  assert.equal(ctx.db.media.length, 0);
-  assert.equal(ctx.r2.objects.size, 0);
-});
-
-test("L5: media purge reports storage_error (purged:true) when R2 delete fails — never silent 200", async () => {
-  const ctx = await makeEnv();
-  const media = await uploadOk(ctx, jpegBytes(), { filename: "l5-faildel.jpg" });
-  assert.equal((await call(ctx, "DELETE", `/api/admin/media/${media.id}`)).status, 200);
-  ctx.db.media.find((m) => m.id === media.id).deleted_at = NOW - 31 * 86400;
-  await grantStepUp(ctx);
-  ctx.r2.failDelete = true;
+  // Even a stray MEDIA property in env is ignored: purge touches D1 only.
+  ctx.env.MEDIA = { delete: async () => { throw new Error("must not be called"); } };
   const res = await call(ctx, "POST", `/api/admin/media/${media.id}/purge`);
-  assert.equal(res.status, 500);
-  const data = await body(res);
-  assert.equal(data.error, "storage_error");
-  assert.equal(data.purged, true, "operator told the DB row is purged but the object orphaned");
-  assert.equal(ctx.db.media.length, 0, "row purged in DB (authoritative)");
+  assert.equal(res.status, 200, `purge failed: ${res.status} ${await res.clone().text()}`);
+  assert.equal(ctx.db.media.length, 0);
   assert.equal(auditOf(ctx, "media_purged").length, 1);
-  assert.equal(ctx.r2.objects.has(media.object_key), true, "unreachable orphan remains for inventory reconciliation");
-  ctx.r2.failDelete = false;
   const retry = await call(ctx, "POST", `/api/admin/media/${media.id}/purge`);
   assert.equal(retry.status, 404, "row already gone on retry");
+});
+
+test("L5: legacy r2 row purges metadata-only without any storage binding", async () => {
+  const ctx = await makeEnv();
+  const legacy = {
+    id: 700, object_key: "media/44444444-4444-4444-8444-444444444444.jpg",
+    display_name: "legacy-old.jpg", content_type: "image/jpeg", size_bytes: 9000,
+    alt_text: "Legacy", caption: "", source_kind: "r2", source_url: null,
+    created_at: NOW - 40 * 86400, updated_at: NOW - 31 * 86400, deleted_at: NOW - 31 * 86400,
+  };
+  ctx.db.media.push(legacy);
+  await grantStepUp(ctx);
+  const res = await call(ctx, "POST", `/api/admin/media/${legacy.id}/purge`);
+  assert.equal(res.status, 200, `legacy purge failed: ${res.status} ${await res.clone().text()}`);
+  assert.equal(ctx.db.media.some((m) => m.id === legacy.id), false);
+  assert.equal(auditOf(ctx, "media_purged").length, 1);
 });
 
 test("L6: unused=1 pagination is SQL-bounded (COUNT + LIMIT/OFFSET anti-joins, no id scan)", async () => {
@@ -1969,134 +1893,82 @@ test("I1: message export carries HSTS on JSON and CSV responses", async () => {
   }
 });
 
-test("I2: quoted boundary containing ';' is rejected fail-closed (documented limitation)", async () => {
+test("I2: quoted boundary containing ';' gets the same fail-closed 501 (no parser runs)", async () => {
   const ctx = await makeEnv();
   const res = await upload(ctx, {
     parts: [filePart(jpegBytes())],
     contentType: 'multipart/form-data; boundary="abc;def"',
   });
-  assert.equal(res.status, 400);
-  assert.equal((await body(res)).error, "invalid_multipart");
-  assert.equal(ctx.r2.puts, 0);
+  assert.equal(res.status, 501);
+  assert.equal((await body(res)).error, "upload_not_supported");
   assert.equal(ctx.db.media.length, 0);
 });
 
-test("I3: object-key UUID collision retries once for both upload and replace", async () => {
+test("I3: duplicate source on register and replace -> 409 source_taken, original intact", async () => {
   const ctx = await makeEnv();
-  const existing = await uploadOk(ctx, jpegBytes(), { filename: "collision-seed.jpg" });
-  const existingUuid = existing.object_key.slice("media/".length).replace(/\.jpg$/, "");
-  const origRandomUUID = crypto.randomUUID;
+  const existing = await uploadOk(ctx, jpegBytes(), { filename: "collision-seed.jpg", source: "/images/dup.jpg" });
+  const auditsBefore = auditOf(ctx, "media_registered").length;
 
-  // Upload: first generated key collides with the seed row, retry lands.
-  let calls = 0;
-  crypto.randomUUID = () => { calls += 1; return calls === 1 ? existingUuid : origRandomUUID.call(crypto); };
-  let res;
-  try {
-    res = await upload(ctx, { parts: [filePart(jpegBytes(), { filename: "retry-upload.jpg" })] });
-  } finally {
-    crypto.randomUUID = origRandomUUID;
-  }
-  assert.equal(res.status, 201, `upload collision retry failed: ${res.status}`);
-  assert.ok(calls >= 2, "upload generated a second key");
-  const uploaded = (await body(res)).media;
-  assert.notEqual(uploaded.object_key, existing.object_key);
+  // Register: same source again.
+  let res = await call(ctx, "POST", "/api/admin/media", { json: { source: "/images/dup.jpg" } });
+  assert.equal(res.status, 409);
+  assert.equal((await body(res)).error, "source_taken");
+  assert.equal(ctx.db.media.length, 1);
+  assert.equal(auditOf(ctx, "media_registered").length, auditsBefore);
 
-  // Replace: same one-collision behaviour on the replace path.
-  const project = await createProjectOk(ctx, { slug: "i3-proj", title: "I3", cover_media_id: uploaded.id });
-  const uploadedUuid = uploaded.object_key.slice("media/".length).replace(/\.jpg$/, "");
-  calls = 0;
-  crypto.randomUUID = () => { calls += 1; return calls === 1 ? uploadedUuid : origRandomUUID.call(crypto); };
-  try {
-    res = await uploadTo(ctx, `/api/admin/media/${uploaded.id}/replace`, {
-      parts: [filePart(jpegBytes(), { filename: "retry-replace.jpg" })],
-    });
-  } finally {
-    crypto.randomUUID = origRandomUUID;
-  }
-  assert.equal(res.status, 201, `replace collision retry failed: ${res.status} ${await res.clone().text()}`);
-  assert.ok(calls >= 2, "replace generated a second key");
-  const fresh = (await body(res)).media;
-  assert.equal(ctx.db.projects.find((p) => p.id === project.id).cover_media_id, fresh.id);
-  assert.ok(ctx.db.media.find((m) => m.id === uploaded.id).deleted_at > 0);
-  assert.equal(auditOf(ctx, "media_replaced").length, 1);
+  // Replace: point another row at the already-registered source.
+  const other = await uploadOk(ctx, jpegBytes(), { filename: "other.jpg", source: "/images/other.jpg" });
+  const project = await createProjectOk(ctx, { slug: "i3-proj", title: "I3", cover_media_id: other.id });
+  res = await replaceSource(ctx, other.id, "/images/dup.jpg");
+  assert.equal(res.status, 409);
+  assert.equal((await body(res)).error, "source_taken");
+  assert.equal(ctx.db.projects.find((p) => p.id === project.id).cover_media_id, other.id, "refs untouched");
+  assert.equal(ctx.db.media.find((m) => m.id === other.id).deleted_at, null);
+  assert.equal(ctx.db.media.find((m) => m.id === existing.id).deleted_at, null, "victim row intact");
+  assert.equal(auditOf(ctx, "media_replaced").length, 0);
 });
 
 // ------------------------------------------------------------ complete remediation regressions
-// Added for the post-audit remediation mission: orphan reconciliation,
-// create-only R2 puts (victim preservation), the L3 replace-audit guard
+// Added for the post-audit remediation mission (orphan/R2-put tests were
+// rewritten for the R2-free register/replace model): source-collision
+// victim preservation, the L3 replace-audit guard
 // under a same-second concurrent soft-delete, conditional site-content
 // saves, conditional project PATCH under a racing edit, and SQL-bounded
 // media reference loading.
 
-test("orphans: list diffs bucket against rows; delete is step-up gated and reference-checked", async () => {
+test("orphans: endpoints removed — GET/DELETE /api/admin/media/orphans fail closed 404", async () => {
   const ctx = await makeEnv();
   const kept = await uploadOk(ctx, jpegBytes(), { filename: "kept.jpg" });
-  const orphanKey = "media/11111111-2222-4333-8444-555555555555.jpg";
-  ctx.r2.objects.set(orphanKey, { bytes: jpegBytes(10), contentType: "image/jpeg", etag: '"orphan"' });
+  const auditsBefore = ctx.db.audit.length;
 
   let res = await call(ctx, "GET", "/api/admin/media/orphans");
-  assert.equal(res.status, 200);
-  let data = await body(res);
-  assert.ok(data.orphans.some((o) => o.key === orphanKey), "unreferenced object listed as orphan");
-  assert.equal(data.orphans.some((o) => o.key === kept.object_key), false, "referenced object not listed");
-  assert.ok(data.scanned >= 2);
-
-  // Referenced key: refused before step-up is involved, object intact.
-  res = await call(ctx, "DELETE", "/api/admin/media/orphans", { json: { object_key: kept.object_key } });
-  assert.equal(res.status, 409);
-  assert.equal((await body(res)).error, "media_still_referenced");
-  assert.equal(ctx.r2.objects.has(kept.object_key), true, "referenced object survives delete attempt");
-
-  // True orphan without step-up: refused, object intact.
-  res = await call(ctx, "DELETE", "/api/admin/media/orphans", { json: { object_key: orphanKey } });
-  assert.equal(res.status, 403);
-  assert.equal((await body(res)).error, "step_up_required");
-  assert.equal(ctx.r2.objects.has(orphanKey), true);
-
-  await grantStepUp(ctx);
-  res = await call(ctx, "DELETE", "/api/admin/media/orphans", { json: { object_key: orphanKey } });
-  assert.equal(res.status, 200, `orphan delete failed: ${res.status} ${await res.clone().text()}`);
-  assert.equal(ctx.r2.objects.has(orphanKey), false, "orphan object deleted");
-  const audits = auditOf(ctx, "media_orphan_deleted");
-  assert.equal(audits.length, 1);
-  assert.deepEqual(JSON.parse(audits[0].metadata), { object_key: orphanKey });
-
-  // Second delete of the same key: honest 404, no second audit.
-  await grantStepUp(ctx);
-  res = await call(ctx, "DELETE", "/api/admin/media/orphans", { json: { object_key: orphanKey } });
   assert.equal(res.status, 404);
-  assert.equal((await body(res)).error, "orphan_not_found");
-  assert.equal(auditOf(ctx, "media_orphan_deleted").length, 1);
+  assert.deepEqual(await body(res), { error: "not_found" });
+
+  await grantStepUp(ctx);
+  res = await call(ctx, "DELETE", "/api/admin/media/orphans", { json: { object_key: kept.object_key } });
+  assert.equal(res.status, 404);
+  assert.equal(ctx.db.media.length, 1, "referenced row untouched");
+  assert.equal(ctx.db.media[0].deleted_at, null);
+  assert.equal(ctx.db.audit.length, auditsBefore, "no orphan audit exists anymore");
 });
 
-test("conditional-create: upload UUID collision preserves victim bytes and never compensates-delete", async () => {
+test("conditional-create: replace onto an already-registered source preserves the victim row", async () => {
   const ctx = await makeEnv();
-  const victimKey = "media/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jpg";
-  const victimBytes = new Uint8Array([9, 9, 9, 9]);
-  ctx.r2.objects.set(victimKey, { bytes: victimBytes, contentType: "image/jpeg", etag: '"victim"' });
-  const deletesBefore = ctx.r2.deletes;
+  const victim = await uploadOk(ctx, jpegBytes(), { filename: "victim.jpg", source: "/images/victim.jpg" });
+  const target = await uploadOk(ctx, jpegBytes(), { filename: "target.jpg", source: "/images/target.jpg" });
+  const project = await createProjectOk(ctx, { slug: "cc-proj", title: "CC", cover_media_id: target.id });
 
-  const origRandomUUID = crypto.randomUUID;
-  const freshUuid = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
-  let calls = 0;
-  crypto.randomUUID = () => {
-    calls += 1;
-    return calls === 1 ? "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" : freshUuid;
-  };
-  let res;
-  try {
-    res = await upload(ctx, { parts: [filePart(jpegBytes(), { filename: "collide.jpg" })] });
-  } finally {
-    crypto.randomUUID = origRandomUUID;
-  }
-  assert.equal(res.status, 201, `upload failed: ${res.status}`);
-  const uploaded = (await body(res)).media;
-  assert.equal(uploaded.object_key, `media/${freshUuid}.jpg`, "retry landed on the fresh key");
-  assert.ok(calls >= 2, "a second key was generated");
-  // The pre-existing object at the collided key is byte-for-byte intact and
-  // was never compensation-deleted (create-only put returned null).
-  assert.deepEqual(ctx.r2.objects.get(victimKey).bytes, victimBytes, "victim object bytes preserved");
-  assert.equal(ctx.r2.deletes, deletesBefore, "no compensating delete issued");
+  const res = await replaceSource(ctx, target.id, "/images/victim.jpg");
+  assert.equal(res.status, 409);
+  assert.equal((await body(res)).error, "source_taken");
+  const victimRow = ctx.db.media.find((m) => m.id === victim.id);
+  assert.equal(victimRow.deleted_at, null, "victim never soft-deleted by a refused replace");
+  assert.equal(victimRow.object_key, "/images/victim.jpg");
+  assert.equal(ctx.db.projects.find((p) => p.id === project.id).cover_media_id, target.id);
+  assert.equal(ctx.db.media.find((m) => m.id === target.id).deleted_at, null);
+  assert.equal(auditOf(ctx, "media_replaced").length, 0);
+  assert.equal(ctx.db.media.length, 2);
 });
 
 test("replace race (L3 regression): concurrent soft-delete after claim yields no spurious audit and no 201", async () => {
@@ -2110,24 +1982,16 @@ test("replace race (L3 regression): concurrent soft-delete after claim yields no
     row.deleted_at = NOW;
     row.updated_at = NOW + 0.5;
   };
-  const res = await uploadTo(ctx, `/api/admin/media/${oldMedia.id}/replace`, {
-    parts: [filePart(jpegBytes(), { filename: "race-new.jpg" })],
-  });
+  const res = await replaceSource(ctx, oldMedia.id, "/images/race-new.jpg");
   // The conditional insert guard (old row still live at the claim marker)
   // loses first here, so the honest outcome is 404 for the superseded-deleted
-  // record — still no success response and no spurious audit. (The deeper
-  // audit-guard path, where the insert lands but the soft-delete loses, is
-  // covered on real SQLite in the race harness.)
+  // record — still no success response and no spurious audit.
   assert.equal(res.status, 404, `expected loud failure, got ${res.status}`);
   assert.equal((await body(res)).error, "not_found");
   assert.equal(auditOf(ctx, "media_replaced").length, 0, "no spurious media_replaced audit");
   const row = ctx.db.media.find((m) => m.id === oldMedia.id);
   assert.equal(row.deleted_at, NOW, "concurrent winner's delete intact");
   assert.equal(row.updated_at, NOW + 0.5, "concurrent winner's updated_at intact (not marker-restored)");
-  // Note: the fake batch is sequential, so the conditional insert may have
-  // applied before the guard failed; real D1 batch atomicity is covered by
-  // the real-SQLite race harness. The contract asserted here is: no fake
-  // success response and no spurious audit for a race the claim lost.
 });
 
 test("site-content: stale expected_updated_at -> 409, no overwrite, no extra audit", async () => {

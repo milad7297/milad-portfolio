@@ -547,7 +547,7 @@ async function fetchAdminMedia(db, ids) {
   if (unique.length === 0) return byId;
   const placeholders = unique.map(() => "?").join(", ");
   const { results } = await db
-    .prepare(`SELECT id, object_key, alt_text, deleted_at FROM media WHERE id IN (${placeholders})`)
+    .prepare(`SELECT id, object_key, alt_text, source_kind, source_url, deleted_at FROM media WHERE id IN (${placeholders})`)
     .bind(...unique)
     .all();
   for (const row of results || []) byId.set(row.id, row);

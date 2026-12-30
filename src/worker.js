@@ -39,16 +39,14 @@ import {
 import {
   handleGetAdminMedia,
   handleGetAdminMediaContent,
-  handleDeleteMediaOrphan,
   handleListAdminMedia,
-  handleListMediaOrphans,
+  handleRegisterAdminMedia,
   handlePatchAdminMedia,
   handlePublicMedia,
   handlePurgeAdminMedia,
   handleReplaceAdminMedia,
   handleRestoreAdminMedia,
   handleSoftDeleteAdminMedia,
-  handleUploadMedia,
 } from "./lib/media.js";
 import {
   handleDeleteMessage,
@@ -136,9 +134,9 @@ const ROUTES = [
   ["GET", /^\/api\/admin\/audit-log$/, (request, env) => handleListAdminAuditLog(request, env)],
 
   ["GET", /^\/api\/admin\/media$/, (request, env) => handleListAdminMedia(request, env)],
-  ["GET", /^\/api\/admin\/media\/orphans$/, (request, env) => handleListMediaOrphans(request, env)],
-  ["DELETE", /^\/api\/admin\/media\/orphans$/, (request, env) => handleDeleteMediaOrphan(request, env)],
-  ["POST", /^\/api\/admin\/media$/, (request, env) => handleUploadMedia(request, env)],
+  // No orphan routes and no byte upload: POST /media registers an existing
+  // asset path / https URL (multipart -> 501). Unknown media sub-paths 404.
+  ["POST", /^\/api\/admin\/media$/, (request, env) => handleRegisterAdminMedia(request, env)],
   ["GET", /^\/api\/admin\/media\/(\d+)\/content$/, (request, env, params) => handleGetAdminMediaContent(request, env, params)],
   ["GET", /^\/api\/admin\/media\/(\d+)$/, (request, env, params) => handleGetAdminMedia(request, env, params)],
   ["PATCH", /^\/api\/admin\/media\/(\d+)$/, (request, env, params) => handlePatchAdminMedia(request, env, params)],
