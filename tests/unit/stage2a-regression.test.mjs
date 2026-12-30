@@ -60,6 +60,7 @@ class FakeDB {
     this.sessions = [];
     this.events = [];
     this.messages = [];
+    this.cmsAudit = [];
     this.nextUserId = 1;
     this.nextCredId = 1;
     this.nextCodeId = 1;
@@ -202,6 +203,10 @@ class FakeDB {
         return { meta: { changes: 1 } };
       }
       return { meta: { changes: 0 } };
+    }
+    if (sql.includes("INSERT INTO cms_audit_log")) {
+      this.cmsAudit.push({ actor_user_id: p[0], action: p[1], target_type: p[2], target_id: p[3], metadata: p[4], created_at: p[5] });
+      return { meta: { changes: 1 } };
     }
     if (sql.includes("DELETE FROM rate_limits")) {
       this.rateCleanups += 1;

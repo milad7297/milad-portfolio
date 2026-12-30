@@ -113,6 +113,233 @@
       </div>
     </div>
 
+    <div class="panel" id="projectsPanel">
+      <h2>Projects</h2>
+      <div class="toolbar">
+        <input id="projSearch" type="search" placeholder="Search title, slug, or summary" aria-label="Search projects">
+        <select id="projStatusFilter" aria-label="Filter projects by status">
+          <option value="">All statuses</option>
+          <option value="draft">Draft</option>
+          <option value="published">Published</option>
+          <option value="archived">Archived</option>
+        </select>
+        <label class="check-field"><input type="checkbox" id="projShowDeleted"> Show deleted</label>
+        <button class="btn" id="projSearchBtn" type="button">Search</button>
+        <span class="spacer"></span>
+        <button class="btn btn-primary" id="newProjectBtn" type="button">New project</button>
+      </div>
+      <p class="error" id="projError" role="alert" hidden></p>
+      <p class="success" id="projOk" hidden></p>
+      <div class="messages" id="projectsList"></div>
+      <div class="pagination">
+        <button class="btn btn-ghost" id="projPrevBtn" type="button">Previous</button>
+        <span id="projPageInfo">Page 1</span>
+        <button class="btn btn-ghost" id="projNextBtn" type="button">Next</button>
+      </div>
+      <div id="projectEditor" hidden>
+        <h3 id="projectEditorTitle">Project</h3>
+        <label class="field">Slug
+          <input id="pSlug" type="text" placeholder="my-project" maxlength="80">
+        </label>
+        <label class="field">Title
+          <input id="pTitle" type="text" maxlength="120">
+        </label>
+        <label class="field">Summary
+          <input id="pSummary" type="text" maxlength="300">
+        </label>
+        <label class="field">Description
+          <textarea id="pDescription" rows="6" maxlength="10000"></textarea>
+        </label>
+        <label class="field">Technologies (comma-separated)
+          <input id="pTechnologies" type="text" placeholder="TypeScript, D1, Workers">
+        </label>
+        <label class="field">Category
+          <input id="pCategory" type="text" maxlength="60">
+        </label>
+        <label class="field">Links (one per line: Label | https://…)
+          <textarea id="pLinks" rows="3" placeholder="Live site | https://example.com"></textarea>
+        </label>
+        <label class="field">Cover media ID (leave empty for none)
+          <input id="pCoverId" type="number" min="1" step="1" placeholder="e.g. 12">
+        </label>
+        <p class="muted small">Register the image in the Media library below first, then enter its ID here.</p>
+        <label class="field">Gallery media IDs (comma-separated)
+          <input id="pGalleryIds" type="text" placeholder="3, 4, 9">
+        </label>
+        <label class="field">Sort order (-10000 to 10000)
+          <input id="pSortOrder" type="number" min="-10000" max="10000" step="1">
+        </label>
+        <p class="error" id="projectFormError" role="alert" hidden></p>
+        <div class="toolbar">
+          <button class="btn btn-primary" id="saveProjectBtn" type="button">Create project</button>
+          <button class="btn btn-ghost" id="cancelProjectBtn" type="button">Cancel</button>
+          <span class="spacer"></span>
+          <button class="btn" id="publishProjectBtn" type="button">Publish</button>
+          <button class="btn" id="unpublishProjectBtn" type="button">Unpublish</button>
+          <button class="btn" id="archiveProjectBtn" type="button">Archive</button>
+          <button class="btn" id="restoreProjectBtn" type="button">Restore</button>
+          <button class="btn btn-danger" id="deleteProjectBtn" type="button">Soft-delete</button>
+          <button class="btn btn-danger" id="purgeProjectBtn" type="button">Permanently purge</button>
+        </div>
+        <p class="muted small" id="projectMeta"></p>
+      </div>
+    </div>
+
+    <div class="panel" id="articlesPanel">
+      <h2>Articles</h2>
+      <div class="toolbar">
+        <input id="artSearch" type="search" placeholder="Search title, excerpt, or body" aria-label="Search articles">
+        <select id="artStatusFilter" aria-label="Filter articles by status">
+          <option value="">All statuses</option>
+          <option value="draft">Draft</option>
+          <option value="published">Published</option>
+          <option value="archived">Archived</option>
+        </select>
+        <label class="check-field"><input type="checkbox" id="artShowDeleted"> Show deleted</label>
+        <button class="btn" id="artSearchBtn" type="button">Search</button>
+        <span class="spacer"></span>
+        <button class="btn btn-primary" id="newArticleBtn" type="button">New article</button>
+      </div>
+      <p class="error" id="artError" role="alert" hidden></p>
+      <p class="success" id="artOk" hidden></p>
+      <div class="messages" id="articlesList"></div>
+      <div class="pagination">
+        <button class="btn btn-ghost" id="artPrevBtn" type="button">Previous</button>
+        <span id="artPageInfo">Page 1</span>
+        <button class="btn btn-ghost" id="artNextBtn" type="button">Next</button>
+      </div>
+      <div id="articleEditor" hidden>
+        <h3 id="articleEditorTitle">Article</h3>
+        <label class="field">Slug
+          <input id="aSlug" type="text" placeholder="my-article" maxlength="80">
+        </label>
+        <label class="field">Title
+          <input id="aTitle" type="text" maxlength="160">
+        </label>
+        <label class="field">Excerpt
+          <textarea id="aExcerpt" rows="3" maxlength="500"></textarea>
+        </label>
+        <label class="field">Body (plain text)
+          <textarea id="aBody" rows="12" maxlength="50000"></textarea>
+        </label>
+        <label class="field">Categories (comma-separated)
+          <input id="aCategories" type="text" placeholder="Security, Web">
+        </label>
+        <label class="field">Cover media ID (leave empty for none)
+          <input id="aCoverId" type="number" min="1" step="1" placeholder="e.g. 12">
+        </label>
+        <p class="muted small">Register the image in the Media library below first, then enter its ID here.</p>
+        <label class="field">Publication date/time (optional; empty = no scheduled date)
+          <input id="aPublishedAt" type="datetime-local">
+        </label>
+        <label class="field">SEO title
+          <input id="aSeoTitle" type="text" maxlength="120">
+        </label>
+        <label class="field">SEO description
+          <textarea id="aSeoDescription" rows="2" maxlength="320"></textarea>
+        </label>
+        <p class="error" id="articleFormError" role="alert" hidden></p>
+        <div class="toolbar">
+          <button class="btn btn-primary" id="saveArticleBtn" type="button">Create article</button>
+          <button class="btn btn-ghost" id="cancelArticleBtn" type="button">Cancel</button>
+          <button class="btn" id="previewArticleBtn" type="button">Preview</button>
+          <span class="spacer"></span>
+          <button class="btn" id="publishArticleBtn" type="button">Publish</button>
+          <button class="btn" id="unpublishArticleBtn" type="button">Unpublish</button>
+          <button class="btn" id="archiveArticleBtn" type="button">Archive</button>
+          <button class="btn" id="restoreArticleBtn" type="button">Restore</button>
+          <button class="btn btn-danger" id="deleteArticleBtn" type="button">Soft-delete</button>
+          <button class="btn btn-danger" id="purgeArticleBtn" type="button">Permanently purge</button>
+        </div>
+        <p class="muted small" id="articleMeta"></p>
+        <div id="articlePreview" hidden>
+          <h3>Preview (public shape)</h3>
+          <pre class="message-body" id="articlePreviewBody"></pre>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel" id="mediaPanel">
+      <h2>Media library</h2>
+      <p class="muted small">Images are not uploaded here. To add an image: commit the file to the repository under <code>public/images/</code>, deploy, then register its path here (for example <code>/images/hero.jpg</code>). You can also register a validated <code>https://</code> image URL. Nothing is uploaded to storage from this panel, and repository files must be deployed before registering or the path will be rejected.</p>
+      <div class="toolbar">
+        <input id="mediaSource" type="text" placeholder="/images/hero.jpg or https://example.com/hero.jpg" aria-label="Image path or URL to register">
+        <button class="btn btn-primary" id="mediaRegisterBtn" type="button">Register image</button>
+        <span class="muted small" id="mediaRegisterState"></span>
+      </div>
+      <p class="muted small">JPEG, PNG, or WebP only. External URLs must be https and end in .jpg, .jpeg, .png, or .webp. Repository paths are public once deployed, so only register images that may be published.</p>
+      <div class="toolbar">
+        <input id="mediaSearch" type="search" placeholder="Search filename or key" aria-label="Search media">
+        <select id="mediaTypeFilter" aria-label="Filter media by type">
+          <option value="">All types</option>
+          <option value="image/jpeg">JPEG</option>
+          <option value="image/png">PNG</option>
+          <option value="image/webp">WebP</option>
+        </select>
+        <label class="check-field"><input type="checkbox" id="mediaUnusedOnly"> Unused only</label>
+        <label class="check-field"><input type="checkbox" id="mediaShowDeleted"> Show deleted</label>
+        <button class="btn" id="mediaSearchBtn" type="button">Search</button>
+      </div>
+      <p class="error" id="mediaError" role="alert" hidden></p>
+      <p class="success" id="mediaOk" hidden></p>
+      <div class="messages" id="mediaList"></div>
+      <div class="pagination">
+        <button class="btn btn-ghost" id="mediaPrevBtn" type="button">Previous</button>
+        <span id="mediaPageInfo">Page 1</span>
+        <button class="btn btn-ghost" id="mediaNextBtn" type="button">Next</button>
+      </div>
+      <div id="mediaDetail" hidden>
+        <h3>Media item</h3>
+        <img id="mPreview" class="media-preview" alt="">
+        <label class="field">Alt text
+          <input id="mAlt" type="text" maxlength="200">
+        </label>
+        <label class="field">Caption
+          <input id="mCaption" type="text" maxlength="300">
+        </label>
+        <label class="field">Display name
+          <input id="mDisplayName" type="text" maxlength="120">
+        </label>
+        <div class="toolbar">
+          <button class="btn btn-primary" id="saveMediaBtn" type="button">Save metadata</button>
+          <span class="spacer"></span>
+          <button class="btn btn-danger" id="softDeleteMediaBtn" type="button">Soft-delete</button>
+          <button class="btn" id="restoreMediaBtn" type="button">Restore</button>
+          <button class="btn btn-danger" id="purgeMediaBtn" type="button">Permanently purge</button>
+        </div>
+        <div class="toolbar" id="replaceMediaBtnWrap">
+          <input id="mediaReplaceSource" type="text" placeholder="Replacement /images/... path or https://... URL" aria-label="Replacement image path or URL">
+          <button class="btn" id="replaceMediaBtn" type="button">Replace everywhere</button>
+        </div>
+        <p class="muted small">Replacing registers the new source, repoints every project/article reference to it, and soft-deletes this record. The old image file itself is not deleted.</p>
+        <p class="muted small" id="mediaMeta"></p>
+      </div>
+    </div>
+
+    <div class="panel" id="siteContentPanel">
+      <h2>Site content</h2>
+      <p class="muted small">Editable homepage/profile strings (English only). Empty values fall back to the defaults baked into the site.</p>
+      <p class="error" id="siteError" role="alert" hidden></p>
+      <div id="siteContentList"></div>
+    </div>
+
+    <div class="panel" id="auditPanel">
+      <h2>Audit log</h2>
+      <div class="toolbar">
+        <input id="auditActionFilter" type="text" placeholder="Action (e.g. media_purged)" aria-label="Filter audit log by action">
+        <input id="auditTypeFilter" type="text" placeholder="Target type (e.g. media)" aria-label="Filter audit log by target type">
+        <input id="auditIdFilter" type="number" min="1" step="1" placeholder="Target ID" aria-label="Filter audit log by target ID">
+        <button class="btn" id="auditSearchBtn" type="button">Filter</button>
+      </div>
+      <p class="error" id="auditError" role="alert" hidden></p>
+      <div class="messages" id="auditList"></div>
+      <div class="pagination">
+        <button class="btn btn-ghost" id="auditPrevBtn" type="button">Previous</button>
+        <span id="auditPageInfo">Page 1</span>
+        <button class="btn btn-ghost" id="auditNextBtn" type="button">Next</button>
+      </div>
+    </div>
+
     <div class="panel">
       <h2>Security</h2>
       <h3>Passkeys</h3>

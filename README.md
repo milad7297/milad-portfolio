@@ -34,14 +34,42 @@ requests) with a Workers Static Assets + Worker + D1 backend:
   services. Message contents and IPs are never written to logs (rate-limit
   identifiers are HMAC-hashed).
 
+## CMS (projects, articles, media, site content)
+
+The admin shell at `/admin` now also manages the portfolio CMS — Projects,
+Articles, Media library, Site content, and the Audit log — on top of Messages
+and Security. Content and media metadata live in D1
+(`migrations/0002_content_cms.sql`, plus the additive
+`migrations/0003_media_sources.sql`). **Images are not uploaded to any
+storage service and the Worker needs no paid add-on:** the site owner commits
+image files to the repository under `public/images/`, deploys them as
+Workers Static Assets, and then registers the deployed path (e.g.
+`/images/hero.jpg`) — or a validated `https://` image URL — in the Media
+library. Registered media are referenced by ID from Projects/Articles and
+resolve directly to that source in the public APIs. (Rows created by the
+older R2-based build keep their metadata and references; their bytes are
+no longer served — see the ops guide.) Every CMS mutation (including message
+status/delete/export) commits a `cms_audit_log` row atomically with the
+change; permanent purging and media replacement of published references
+additionally require a passkey step-up.
+
+**Status:** implemented and locally tested (unit suite in `package.json`;
+Wrangler-local D1 checks; integration checks). It has **not** been deployed
+by this change: no remote database was migrated and no remote Worker was
+updated. The homepage (`public/index.html`) is still static and does not
+consume the public CMS APIs yet. See `docs/cms-operations.md` for
+architecture, the image workflow, environment variables,
+staging/production prerequisites, deployment, backup/restore, rollback, and
+known limitations — read it before deploying.
+
 ## Local development
 
-Prerequisites: Node 20+, `npm install` (installs Wrangler as the only
-devDependency; the Worker runtime itself has zero dependencies).
+Prerequisites: Node ≥22.19 for Wrangler 4.x, `npm install` (installs Wrangler
+as the only devDependency; the Worker runtime itself has zero dependencies).
 
 ```bash
 cp .dev.vars.example .dev.vars   # generate fresh local secrets; keep its ORIGIN=http://localhost:8787
-npm run db:migrate:local:staging # apply migrations/0001_init.sql to local D1
+npm run db:migrate:local:staging # apply migrations 0001–0003 to local D1
 npm run dev                      # staging config locally on http://localhost:8787
 npm run test:unit                # node:test unit tests (pure libs + handler regressions with a fake D1)
 BASE_URL=http://localhost:8787 npm run test:integration
@@ -74,6 +102,8 @@ real `RP_ID`/`ORIGIN`.
 - `src/worker.js` — router (`/api/*` always reaches the Worker; assets served asset-first)
 - `src/lib/` — `http`, `validation`, `util`, `cbor`, `webauthn`, `ratelimit`, `auth`, `passkey`, `contact`, `admin`
 - `migrations/0001_init.sql` — messages, admin user (singleton), credentials, challenges, sessions, recovery codes, rate limits, security events
+- `migrations/0002_content_cms.sql` — CMS tables (projects, articles, media, site content, audit log)
+- `migrations/0003_media_sources.sql` — additive media source columns (`source_kind`/`source_url`) for repository-asset/URL media
 - `tests/unit/unit.test.mjs`, `tests/unit/stage2a-regression.test.mjs`, `tests/integration.mjs`
 - `wrangler.jsonc` (production: `milad.xyz.ci` custom domain, `workers_dev: false`), `wrangler.staging.jsonc` (staging: `workers_dev: true`)
 
