@@ -102,3 +102,26 @@ textarea#codesText {
   .detail-grid { grid-template-columns: 1fr; }
   .detail-grid dt { margin-top: 8px; }
 }
+.success { color: #9fd8ae; font-size: 14px; }
+.check-field { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--muted); }
+.check-field input { width: auto; margin: 0; }
+.media-item { display: flex; align-items: center; gap: 14px; }
+.media-thumb {
+  width: 56px; height: 56px; object-fit: cover; flex: none;
+  border: 1px solid var(--line); border-radius: 10px; background: #101013;
+}
+.media-item-text { display: block; min-width: 0; }
+.media-preview {
+  display: block; max-width: 100%; max-height: 320px; margin: 6px 0 14px;
+  border: 1px solid var(--line); border-radius: 12px; background: #101013;
+}
+.site-entry { border-top: 1px solid var(--line); padding-top: 6px; margin-top: 10px; }
+.site-entry .toolbar { margin: 0 0 14px; }
+.audit-item { cursor: default; }
+.audit-meta {
+  margin: 8px 0 0; padding: 10px 12px; background: #101013;
+  border: 1px solid var(--line); border-radius: 10px;
+  font-family: ui-monospace, Consolas, monospace; font-size: 12.5px;
+  white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted);
+}
+input[type="file"] { color: var(--muted); font: inherit; font-size: 14px; }

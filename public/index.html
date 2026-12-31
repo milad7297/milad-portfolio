@@ -241,13 +241,16 @@ body.dragging,body.dragging *{user-select:none!important;-webkit-user-select:non
   color:var(--muted);transition:.35s;font-size:16px}
 .work-row.open .work-arrow{transform:rotate(45deg);color:var(--accent-green);border-color:rgba(147,198,171,.45)}
 .work-body{max-height:0;overflow:hidden;transition:max-height .55s cubic-bezier(.22,1,.36,1)}
-.work-row.open .work-body{max-height:340px}
+.work-row.open .work-body{max-height:760px}
 .work-body-inner{padding:0 10px 32px 86px;display:grid;grid-template-columns:1.2fr .8fr;gap:36px;max-width:980px}
 .work-body p{color:var(--muted);font-size:15px;line-height:1.8}
 .outcome{border-left:2px solid var(--muted2);padding-left:20px}
 .outcome .o-lbl{font-family:var(--font);font-size:9.5px;letter-spacing:.22em;text-transform:uppercase;color:var(--accent);margin-bottom:8px}
 .outcome p{color:var(--text);font-size:15px}
 .work-tags{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}
+/* CMS cover (E2): one minimal rule; no existing .work-row markup is affected */
+.work-cover{grid-column:1/-1;display:block;width:100%;height:240px;object-fit:cover;border:1px solid var(--line);border-radius:var(--radius)}
+.cms-prewrap{white-space:pre-wrap}
 
 /* ───────── LAB / TERMINAL ───────── */
 .lab-grid{display:grid;grid-template-columns:1.15fr .85fr;gap:18px;align-items:stretch}
@@ -467,8 +470,8 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
   <!-- ══════════ HERO ══════════ -->
   <section class="hero" id="hero" tabindex="0" aria-label="Introduction. Use arrow keys to rotate the 3D scene.">
     <div class="hero-inner">
-      <h1>Exploring Cybersecurity. Building Software.</h1>
-      <p class="hero-sub">I'm a Computer Engineering student and full-stack developer, focused on ethical cybersecurity. I build practical skills through learning, experimentation, and hands-on projects in web and network security.</p>
+      <h1 id="heroHeading">Exploring Cybersecurity. Building Software.</h1>
+      <p class="hero-sub" id="heroIntro">I'm a Computer Engineering student and full-stack developer, focused on ethical cybersecurity. I build practical skills through learning, experimentation, and hands-on projects in web and network security.</p>
       <div class="hero-ctas">
         <a class="btn btn-primary" href="#work">See my projects</a>
         <a class="btn btn-ghost" href="#contact">Contact me</a>
@@ -499,9 +502,9 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
       <div class="sec-head reveal">
         <div>
           <p class="kicker"><span class="idx">01</span> Skills</p>
-          <h2 class="title">Skills &amp; interests</h2>
+          <h2 class="title" id="skillsHeading">Skills &amp; interests</h2>
         </div>
-        <p class="lead">Things I'm actively learning and practicing right now. This list will grow as I complete projects.</p>
+        <p class="lead" id="skillsIntro">Things I'm actively learning and practicing right now. This list will grow as I complete projects.</p>
       </div>
 
       <div class="cards">
@@ -558,9 +561,9 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
       <div class="sec-head reveal">
         <div>
           <p class="kicker"><span class="idx">02</span> Projects</p>
-          <h2 class="title">Projects</h2>
+          <h2 class="title" id="projectsHeading">Projects</h2>
         </div>
-        <p class="lead">Completed projects will appear here as I finish them — with links to the code and short notes on what I built and learned.</p>
+        <p class="lead" id="projectsIntro">Completed projects will appear here as I finish them — with links to the code and short notes on what I built and learned.</p>
       </div>
 
       <div class="work-list reveal" id="workList">
@@ -651,8 +654,8 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
               <span class="initials">MB</span>
             </div>
             <div>
-              <div class="id-name">Milad Babu</div>
-              <div class="id-role">Full-Stack Developer<br>Cybersecurity Researcher · Web &amp; Network Penetration Tester</div><br>
+              <div class="id-name" id="profileName">Milad Babu</div>
+              <div class="id-role" id="profileRole">Full-Stack Developer<br>Cybersecurity Researcher · Web &amp; Network Penetration Tester</div><br>
               <span class="id-clearance">● Remote worldwide</span>
             </div>
           </div>
@@ -668,7 +671,7 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
         </div>
 
         <div class="about-copy reveal" style="--d:.1s">
-          <h2 class="title" style="margin-bottom:28px">Background</h2>
+          <h2 class="title" id="aboutHeading" style="margin-bottom:28px">Background</h2>
           <p>I'm Milad Babu, a Computer Engineering student with interests in web security, network security, and secure software development. <strong>This site is where I document what I'm learning</strong> and share projects as I build them.</p>
           <p>My current focus is practical: building full-stack applications, and practicing ethical penetration testing on systems I set up myself or that are explicitly provided for learning.</p>
           <div class="principles">
@@ -688,9 +691,9 @@ footer{position:relative;z-index:2;border-top:1px solid var(--line);background:r
       <p class="kicker reveal"><span class="idx">06</span> Contact</p>
       <div class="contact-grid">
         <div class="reveal">
-          <h2 class="contact-big">Get in touch.</h2>
+          <h2 class="contact-big" id="contactHeading">Get in touch.</h2>
           <p class="lead" style="margin-top:26px">If you'd like to talk about a project, a lab experiment, or anything security-related I'm learning, send a message or email me directly.</p>
-          <p class="contact-alt">Prefer email? <a href="mailto:miladbabo3@gmail.com">miladbabo3@gmail.com</a><br>
+          <p class="contact-alt">Prefer email? <a id="contactEmailLink" href="mailto:miladbabo3@gmail.com">miladbabo3@gmail.com</a><br>
             Based in Iran · Available remotely worldwide
           </p>
         </div>
@@ -1435,6 +1438,334 @@ btnQuality.addEventListener("click",()=>{
 });
 if(reducedMotion){ btnPause.textContent="Play"; btnPause.classList.add("active"); }
 })();
+</script>
+<script>
+/* homepage-cms:start */
+/*
+ * Homepage CMS integration (approved decisions E1-E4):
+ * - Projects render into the existing #workList work-row design when the
+ *   public API returns valid published projects; otherwise the hardcoded
+ *   projects-empty fallback stays untouched.
+ * - Site content is applied by id via textContent only (CMS strings are
+ *   never interpreted as markup). E3: the complete profile_role string is
+ *   rendered as plain text. E4: the *_intro fields get .cms-prewrap so
+ *   stored line breaks are preserved. Missing/empty/invalid values keep
+ *   the hardcoded fallbacks.
+ * - Articles (E1): API-only backend content. The homepage deliberately
+ *   does not fetch or render Articles, and no Articles section is added.
+ * - Each endpoint loads independently with an AbortController timeout, so
+ *   one failure never blocks the others. Media sources are same-origin
+ *   asset paths or validated https URLs (R2-free model; never reintroduce
+ *   R2). Broken images remove themselves and leave a text-only row. Row
+ *   open/close animates a JS-measured max-height (see toggleRow), so long
+ *   descriptions are never clipped at any viewport width.
+ */
+(function () {
+  "use strict";
+  var TIMEOUT_MS = 6000;
+  var timeoutOverride = Number(window.__cmsTimeoutMs);
+  if (Number.isFinite(timeoutOverride) && timeoutOverride > 0) TIMEOUT_MS = timeoutOverride;
+
+  var renderedRows = [];
+
+  function isObject(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+  function cleanString(value) {
+    return typeof value === "string" ? value : "";
+  }
+
+  async function fetchJson(url) {
+    var controller = new AbortController();
+    var timer = setTimeout(function () { controller.abort(); }, TIMEOUT_MS);
+    try {
+      var res = await fetch(url, {
+        signal: controller.signal,
+        headers: { Accept: "application/json" },
+      });
+      if (!res || res.ok !== true) throw new Error("bad_status");
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Same-origin absolute paths and https URLs only; everything else
+  // (http, protocol-relative, data:, javascript:, whitespace/control
+  // characters, backslashes) is rejected and the image is skipped.
+  function safeImageUrl(value) {
+    if (typeof value !== "string") return null;
+    var url = value.trim();
+    if (url === "" || /[\s\\]/.test(url) || /[\u0000-\u001F\u007F]/.test(url)) return null;
+    if (url.startsWith("/") && !url.startsWith("//")) return url;
+    try {
+      return new URL(url).protocol === "https:" ? url : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function safeLinkUrl(value) {
+    if (typeof value !== "string") return null;
+    var url = value.trim();
+    if (url === "" || /[\s\u0000-\u001F\u007F]/.test(url)) return null;
+    try {
+      var protocol = new URL(url).protocol;
+      return protocol === "https:" || protocol === "http:" ? url : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function applySiteText(id, value, multiline) {
+    var el = document.getElementById(id);
+    if (!el || typeof value !== "string" || value.trim() === "") return;
+    el.textContent = value;
+    if (multiline) el.classList.add("cms-prewrap");
+  }
+
+  function renderSiteContent(data) {
+    if (!isObject(data) || !isObject(data.values)) return;
+    var values = data.values;
+    applySiteText("heroHeading", values.hero_heading, false);
+    applySiteText("heroIntro", values.hero_intro, true);
+    applySiteText("profileName", values.profile_name, false);
+    // E3: complete CMS string as plain text; natural wrapping preserved.
+    applySiteText("profileRole", values.profile_role, false);
+    applySiteText("skillsHeading", values.skills_heading, false);
+    applySiteText("skillsIntro", values.skills_intro, true);
+    applySiteText("projectsHeading", values.projects_heading, false);
+    applySiteText("projectsIntro", values.projects_intro, true);
+    applySiteText("aboutHeading", values.about_heading, false);
+    applySiteText("contactHeading", values.contact_heading, false);
+    var email = cleanString(values.contact_email).trim();
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      var link = document.getElementById("contactEmailLink");
+      if (link) {
+        link.textContent = email;
+        link.setAttribute("href", "mailto:" + email);
+      }
+    }
+  }
+
+  function projectYear(value) {
+    var ms = NaN;
+    if (typeof value === "number" && Number.isFinite(value)) ms = value * 1000;
+    else if (typeof value === "string") ms = Date.parse(value);
+    if (!Number.isFinite(ms)) return "";
+    var year = new Date(ms).getUTCFullYear();
+    return year > 1900 && year < 2100 ? String(year) : "";
+  }
+
+  function buildProjectRow(project, index) {
+    var row = document.createElement("div");
+    row.className = "work-row";
+
+    var head = document.createElement("div");
+    head.className = "work-head";
+    head.setAttribute("tabindex", "0");
+    head.setAttribute("role", "button");
+    head.setAttribute("aria-expanded", "false");
+
+    var no = document.createElement("span");
+    no.className = "work-no";
+    no.textContent = String(index + 1).padStart(2, "0");
+
+    var titleEl = document.createElement("span");
+    titleEl.className = "work-title";
+    titleEl.textContent = project.title;
+    var summary = cleanString(project.summary);
+    if (summary.trim() !== "") {
+      var small = document.createElement("small");
+      small.textContent = summary;
+      titleEl.appendChild(small);
+    }
+
+    var meta = document.createElement("span");
+    meta.className = "work-meta";
+    var category = cleanString(project.category);
+    if (category.trim() !== "") meta.textContent = category;
+    var year = projectYear(project.published_at);
+    if (year !== "") {
+      if (category.trim() !== "") meta.appendChild(document.createElement("br"));
+      var yearEl = document.createElement("b");
+      yearEl.textContent = year;
+      meta.appendChild(yearEl);
+    }
+
+    var arrow = document.createElement("span");
+    arrow.className = "work-arrow";
+    arrow.setAttribute("aria-hidden", "true");
+    arrow.textContent = "+";
+
+    head.appendChild(no);
+    head.appendChild(titleEl);
+    head.appendChild(meta);
+    head.appendChild(arrow);
+
+    var body = document.createElement("div");
+    body.className = "work-body";
+    var inner = document.createElement("div");
+    inner.className = "work-body-inner";
+
+    var coverUrl = isObject(project.cover) ? safeImageUrl(project.cover.url) : null;
+    if (coverUrl) {
+      var img = document.createElement("img");
+      img.className = "work-cover";
+      img.src = coverUrl;
+      img.alt = cleanString(project.cover.alt);
+      img.loading = "lazy";
+      img.addEventListener("error", function () { img.remove(); });
+      inner.appendChild(img);
+    }
+
+    var description = cleanString(project.description).trim() !== "" ? project.description : summary;
+    if (description.trim() !== "") {
+      var paragraph = document.createElement("p");
+      paragraph.textContent = description;
+      inner.appendChild(paragraph);
+    }
+
+    var links = (Array.isArray(project.links) ? project.links : [])
+      .map(function (link) {
+        if (!isObject(link)) return null;
+        var href = safeLinkUrl(link.url);
+        return href ? { label: cleanString(link.label), href: href } : null;
+      })
+      .filter(Boolean)
+      .slice(0, 4);
+    if (links.length > 0) {
+      var outcome = document.createElement("div");
+      outcome.className = "outcome";
+      var outcomeLabel = document.createElement("div");
+      outcomeLabel.className = "o-lbl";
+      outcomeLabel.textContent = "Links";
+      var outcomeText = document.createElement("p");
+      links.forEach(function (link, i) {
+        if (i > 0) outcomeText.appendChild(document.createTextNode(" \u00B7 "));
+        var anchor = document.createElement("a");
+        anchor.className = "card-link";
+        anchor.href = link.href;
+        anchor.target = "_blank";
+        anchor.rel = "noopener noreferrer";
+        anchor.textContent = link.label.trim() !== "" ? link.label : link.href;
+        outcomeText.appendChild(anchor);
+      });
+      outcome.appendChild(outcomeLabel);
+      outcome.appendChild(outcomeText);
+      inner.appendChild(outcome);
+    }
+
+    var techs = (Array.isArray(project.technologies) ? project.technologies : [])
+      .filter(function (t) { return typeof t === "string" && t.trim() !== ""; })
+      .slice(0, 12);
+    if (techs.length > 0) {
+      var tags = document.createElement("div");
+      tags.className = "work-tags";
+      techs.forEach(function (tech) {
+        var tag = document.createElement("span");
+        tag.className = "tag";
+        tag.textContent = tech;
+        tags.appendChild(tag);
+      });
+      inner.appendChild(tags);
+    }
+
+    body.appendChild(inner);
+    row.appendChild(head);
+    row.appendChild(body);
+
+    // Accordion toggle mirroring the static .work-row behaviour in the
+    // main homepage script (open one row, close the others), plus a
+    // JS-measured max-height: the existing CSS transition (max-height
+    // .55s) is preserved, but the open target is the row's real content
+    // height instead of a fixed cap, so long descriptions are never
+    // clipped. After the opening transition ends, the inline max-height
+    // is released to "none" so later resizes cannot clip either; closing
+    // re-measures, forces a reflow, then transitions back to 0.
+    body.style.maxHeight = "0px";
+    function setRowOpen(open) {
+      if (open) {
+        row.classList.add("open");
+        head.setAttribute("aria-expanded", "true");
+        body.style.maxHeight = body.scrollHeight + "px";
+      } else {
+        body.style.maxHeight = body.scrollHeight + "px";
+        void body.offsetHeight;
+        body.style.maxHeight = "0px";
+        row.classList.remove("open");
+        head.setAttribute("aria-expanded", "false");
+      }
+    }
+    function toggleRow() {
+      var willOpen = !row.classList.contains("open");
+      renderedRows.forEach(function (other) {
+        if (other !== row && other.classList.contains("open") && other._cmsSetOpen) {
+          other._cmsSetOpen(false);
+        }
+      });
+      setRowOpen(willOpen);
+    }
+    row._cmsHead = head;
+    row._cmsBody = body;
+    row._cmsSetOpen = setRowOpen;
+    body.addEventListener("transitionend", function (ev) {
+      if (ev.propertyName !== "max-height") return;
+      if (row.classList.contains("open")) body.style.maxHeight = "none";
+    });
+    head.addEventListener("click", function () { toggleRow(); });
+    head.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        toggleRow();
+      }
+    });
+    return row;
+  }
+
+  function renderProjects(data) {
+    if (!isObject(data) || !Array.isArray(data.projects)) return;
+    var list = document.getElementById("workList");
+    if (!list) return;
+    var rows = [];
+    for (var i = 0; i < data.projects.length && rows.length < 50; i++) {
+      var project = data.projects[i];
+      if (!isObject(project) || typeof project.title !== "string" || project.title.trim() === "") continue;
+      try {
+        var row = buildProjectRow(project, rows.length);
+        if (row) rows.push(row);
+      } catch (err) {
+        // Skip a malformed project; remaining projects still render.
+      }
+    }
+    if (rows.length === 0) return; // hardcoded fallback stays untouched
+    renderedRows = rows;
+    list.replaceChildren.apply(list, rows);
+  }
+
+  function init() {
+    fetchJson("/api/public/projects").then(renderProjects).catch(function () { /* fallback stays */ });
+    fetchJson("/api/public/site-content").then(renderSiteContent).catch(function () { /* fallbacks stay */ });
+    // While an opening transition is still running, keep its inline
+    // max-height matched to the (possibly re-wrapped) content height.
+    window.addEventListener("resize", function () {
+      renderedRows.forEach(function (r) {
+        if (!r.classList.contains("open") || !r._cmsBody) return;
+        var b = r._cmsBody;
+        if (b.style.maxHeight && b.style.maxHeight !== "none") {
+          b.style.maxHeight = b.scrollHeight + "px";
+        }
+      });
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();
+/* homepage-cms:end */
 </script>
 </body>
 </html>
